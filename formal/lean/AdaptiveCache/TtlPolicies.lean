@@ -56,7 +56,8 @@ theorem ceilDiv_mono (a b d : Nat) (h : a ≤ b) :
 -------------------------------------------------------------------------------
 -- 1. Default Adaptive TTL Policy
 --
--- Mirrors src/backends/lruEnvelope.ts:67-77 and adaptiveCacheUpdate.lua:99-113:
+-- Mirrors adaptiveTTL in src/ttlCalculation.ts and adaptiveCacheUpdate.lua.
+-- Increments below one second retain the scaled fraction. Larger increments use:
 --   decayFactor    = 1 - min(0.9, changeCount * 0.01) = (100 - min(90, changeCount)) / 100
 --   increaseFactor = max(0, ttlScaling - 1)
 --   increase       = ceil(floor(dataTTL * increaseFactor) * decayFactor)
@@ -72,7 +73,42 @@ theorem decayNumerator_bounds (changeCount : Nat) :
   unfold decayNumerator
   omega
 
-/-- Next TTL under the default adaptive policy (integer-second model). -/
+/-- An increment smaller than one second still makes progress. All three
+    arguments use a common denominator, e.g. milliseconds. -/
+theorem fractional_growth (prev growth cap : Nat)
+    (hGrowth : 0 < growth) (hRoom : prev < cap) :
+    prev < min cap (prev + growth) ∧ min cap (prev + growth) ≤ cap := by
+  omega
+
+/-- The production branch for a positive scaled increment, in fixed-point
+    units. One second contains `units` ticks. Pass the increment after the
+    scale calculation, before integer-second damping. -/
+def adaptiveGrowth (prev growth initial cap count units : Nat) : Nat :=
+  let whole := growth / units
+  let increase := if whole = 0 then growth
+                  else ceilDiv (whole * decayNumerator count) 100 * units
+  max initial (min cap (prev + increase))
+
+theorem adaptive_progress (prev growth initial cap count units : Nat)
+    (hUnits : 0 < units) (hGain : 0 < growth) (hRoom : prev < cap) (hInit : initial ≤ cap) :
+    prev < adaptiveGrowth prev growth initial cap count units ∧
+    adaptiveGrowth prev growth initial cap count units ≤ cap := by
+  dsimp [adaptiveGrowth]
+  by_cases small : growth / units = 0
+  · simp only [small, ↓reduceIte]
+    have := fractional_growth prev growth cap hGain hRoom
+    omega
+  · simp only [small, ↓reduceIte]
+    have decay := decayNumerator_bounds count
+    have pos : 0 < growth / units * decayNumerator count :=
+      Nat.mul_pos (Nat.pos_of_ne_zero small) (by omega)
+    have bound := ceilDiv_ge (growth / units * decayNumerator count) 100 (by decide)
+    have gain := Nat.mul_pos
+      (show 0 < ceilDiv (growth / units * decayNumerator count) 100 by omega) hUnits
+    omega
+
+/-- Integer-second projection for a single observation with integral inputs.
+    Sub-second increases project to zero here and are handled separately above. -/
 def nextAdaptiveTTL
     (prevTTL initialTTL maxTTL changeCount increaseNum increaseDen : Nat)
     (changed : Bool) : Nat :=
@@ -132,7 +168,7 @@ theorem adaptive_unchanged_monotone
 -------------------------------------------------------------------------------
 -- 2. AIMD TTL Policy
 --
--- Mirrors src/ttlCalculation.ts:32-34 and adaptiveCacheUpdate.lua:75-76,91-94:
+-- Mirrors the AIMD branches in src/ttlCalculation.ts and adaptiveCacheUpdate.lua:
 --   unchanged: target = prevTTL + increaseSeconds
 --   changed:   target = prevTTL * decreaseFactor  (0 < decreaseFactor < 1)
 --   result:    clamp(ceil(clamp(target, initialTTL, maxTTL)), initialTTL, maxTTL)
@@ -196,7 +232,7 @@ theorem aimd_changed_nonincreasing
 -------------------------------------------------------------------------------
 -- 3. EWMA Convex Combination & Clock Monotonicity
 --
--- Mirrors src/ttlCalculation.ts:36-47 and adaptiveCacheUpdate.lua:78-89:
+-- Mirrors the EWMA branches in src/ttlCalculation.ts and adaptiveCacheUpdate.lua:
 --   alpha in (0, 1], represented as `aNum / aDen` with `0 < aNum ≤ aDen`
 --   nextRate = (1 - alpha) * prevRate + alpha * sampleRate
 -------------------------------------------------------------------------------
@@ -249,6 +285,7 @@ theorem ewma_convex_bounds
 structure EwmaState where
   observedAt : Int
   observedHash : Nat
+  observedChangeCount : Nat
   changeRate : Nat
   deriving DecidableEq
 
@@ -270,6 +307,52 @@ theorem ewma_nonpositive_elapsed_preserves_state
   simp only [hClock, ↓reduceIte]
   exact ⟨trivial, by omega, by omega⟩
 
+/-- A timed sample consumes the new counter even when the hash has reverted.
+    This models writers which persist observedChangeCount. -/
+def timedSample (st : EwmaState) (now : Int) (hash count rate : Nat) (changed : Bool) :
+    Bool × EwmaState :=
+  (changed || decide (st.observedHash ≠ hash) || decide (st.observedChangeCount < count),
+    ⟨now, hash, count, rate⟩)
+
+theorem ewma_reversal_counted_once (st : EwmaState) (count rate : Nat) (now later : Int)
+    (advanced : st.observedChangeCount < count) :
+    let reverted := timedSample st now st.observedHash count rate false
+    reverted.1 = true ∧ (timedSample reverted.2 later st.observedHash count rate false).1 = false := by
+  simp [timedSample, advanced]
+
+-------------------------------------------------------------------------------
+-- Periodic prediction when the estimated next change is still in the future.
+-- Time is in milliseconds. Express min(4/5 * remaining, max(fallback, period/4))
+-- in twentieths, then round to a quantum of 1 or 1000 ms before clamping.
+-------------------------------------------------------------------------------
+
+def periodicTarget (remaining fallback period initial cap quantum : Nat) : Nat :=
+  let scaled := min (16 * remaining) (max (20 * fallback) (5 * period))
+  let rounded := ((scaled + 10 * quantum) / (20 * quantum)) * quantum
+  max initial (min cap (min remaining rounded))
+
+theorem periodic_bounds (remaining fallback period initial cap quantum : Nat)
+    (hCap : initial ≤ cap) :
+    initial ≤ periodicTarget remaining fallback period initial cap quantum ∧
+    periodicTarget remaining fallback period initial cap quantum ≤ cap := by
+  dsimp [periodicTarget]
+  omega
+
+theorem periodic_before_deadline (remaining fallback period initial cap quantum : Nat)
+    (hRoom : initial ≤ remaining) :
+    periodicTarget remaining fallback period initial cap quantum ≤ remaining := by
+  dsimp [periodicTarget]
+  omega
+
+/-- A period of 4k+2 ms gives a half-millisecond tie when the quarter step
+    dominates the fallback and fits inside the safety margin. -/
+theorem periodic_quarter_tie (remaining fallback k initial cap : Nat)
+    (base : fallback ≤ k) (margin : 5 * (4 * k + 2) ≤ 16 * remaining)
+    (low : initial ≤ k + 1) (high : k + 1 ≤ cap) :
+    periodicTarget remaining fallback (4 * k + 2) initial cap 1 = k + 1 := by
+  dsimp [periodicTarget]
+  omega
+
 -------------------------------------------------------------------------------
 -- 4. Jitter, Negative Stale Window, and Sub-Second L1 Freshness Safety
 -------------------------------------------------------------------------------
@@ -282,6 +365,25 @@ theorem jitter_never_increases_ttl
     Nat.mul_le_mul_left dataTTL (by omega)
   have h2 := Nat.div_le_div_right (c := scale) h1
   rwa [Nat.mul_div_cancel dataTTL hScale] at h2
+
+/-- Redis and clustered LRU quantize the jittered duration before adding
+    the clock. The one-tick minimum cannot extend an integral positive TTL. -/
+def storedFreshMs (ttlMs jitterNum scale : Nat) : Nat :=
+  max 1 (ttlMs * (scale - jitterNum) / scale)
+
+theorem stored_fresh_bounds (ttlMs jitterNum scale : Nat)
+    (positive : 0 < ttlMs) (denom : 0 < scale) (fraction : jitterNum ≤ scale) :
+    1 ≤ storedFreshMs ttlMs jitterNum scale ∧ storedFreshMs ttlMs jitterNum scale ≤ ttlMs := by
+  have h := jitter_never_increases_ttl ttlMs jitterNum scale denom fraction
+  unfold storedFreshMs
+  omega
+
+/-- With durations in microseconds, adding the two fractional remainders
+    before carrying a millisecond preserves the floor of the combined lifetime. -/
+theorem retention_carry (fresh stale : Nat) :
+    fresh / 1000 + stale / 1000 + (fresh % 1000 + stale % 1000) / 1000 =
+      (fresh + stale) / 1000 := by
+  omega
 
 /-- Negative entries with `staleTTL = 0` have an empty stale window:
     no timestamp can be simultaneously `≥ freshUntil` and `< expiresAt`. -/

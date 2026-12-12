@@ -205,7 +205,7 @@ await cache.invalidateNamespace()
 await cache.close()
 ```
 
-`getMany(keys, { allowStale })` uses batched payload and primary invalidation checks on clustered LRU and supports optional stale reads. Results and events remain per key. Bulk operations are not transactions.
+`getMany(keys, { allowStale })` supports optional stale reads. Clustered LRU batches payload and primary invalidation checks, and Redis pipelines its per-key reads in bounded batches. Results and events remain per key. Bulk operations are not transactions.
 
 Stale windows are measured independently from freshness expiry. Plain `get()` returns fresh entries only; `get(key, { allowStale: true })` exposes retained stale data. Negative entries have no stale window. See the [feature guide](docs/cache-features.md) for force-refresh behavior, events, fingerprints, bulk operations, and custom backend limits.
 
@@ -327,10 +327,10 @@ app.get(
 
 Read path:
 
-1. Read Redis invalidation controls, then check clustered LRU.
+1. Check clustered LRU for a candidate.
 2. Validate the candidate's write token and entry revision against Redis and recheck its freshness. On success, return the local payload. Validation Lua reads and decodes the Redis envelope to detect unversioned writers, but does not transfer it to Node.
 3. On L1 miss, fetch from Redis Lua.
-4. On Redis hit, hydrate L1 with Redis remaining TTL and metadata.
+4. On a fresh Redis hit, read the write token and hydrate L1 with Redis remaining TTL and metadata.
 5. On Redis miss, continue to the handler.
 
 Write path:
@@ -535,7 +535,7 @@ The public hit reports `staleAge` in seconds. A rejected write returns `['INVALI
 
 ## TTL policies
 
-The default policy increases TTL for unchanged content and resets it when content changes. Opt into additive increase/multiplicative decrease with `ttlPolicy: { type: 'aimd' }`, or time-aware smoothing with `ttlPolicy: { type: 'ewma' }`. Both are available on all built-in backends. See [TTL policies](docs/ttl-policies.md) for parameters, formulas, and observation limits.
+The default policy increases TTL for unchanged content and resets it when content changes. For regularly published data, use `ttlPolicy: { type: 'periodic' }` to learn the interval between updates and check closer to the next expected change. Use `aimd` for fixed growth steps or `ewma` to weight observations by elapsed time. See [TTL policies](docs/ttl-policies.md) for configuration, formulas, and observation limits.
 
 ## Default adaptive TTL formula
 
@@ -551,13 +551,14 @@ On unchanged content:
 - Otherwise compute a damped increase:
 
 ```text
-decayFactor = 1.0 - min(0.9, changeCount * 0.01)
-increaseFactor = max(0, ttlScaling - 1)
-increase = ceil(floor(dataTTL * increaseFactor) * decayFactor)
+scaled = dataTTL * max(1, ttlScaling)
+growth = scaled - dataTTL
+whole = floor(growth + min(0.000001, scaled * 2^(-51)))
+increase = whole == 0 ? growth : ceil(whole * (100 - min(90, changeCount)) / 100)
 dataTTL = max(initialTTL, min(dataTTL + increase, maxTTL))
 ```
 
-After either path, clamp `dataTTL` to `maxTTL`. Optional jitter shortens freshness; stale retention extends physical storage without extending the fresh TTL.
+Fractional increases below one second are preserved. After either path, clamp `dataTTL` to `maxTTL`. Optional jitter shortens freshness. Stale retention extends physical storage without extending the fresh TTL.
 
 ## Environment variables
 
@@ -642,7 +643,12 @@ FUZZ_RUNS=1000 FUZZ_SEED=20261021 pnpm run test:fuzz
 
 Each property defaults to 100 generated cases. Failures report a seed, shrink path, and minimal counterexample. To replay one, set `FUZZ_SEED` and `FUZZ_PATH` to the reported values and select that property with `pnpm run test:fuzz -t 'property name'`. Keep confirmed failures as regression tests.
 
-Machine-checked formal specifications and proofs live under [formal/](formal/README.md). Run `pnpm run verify:tla` to model-check write fencing, L1+Redis revision coherence, tag cleanup, coalesced loader/lock coordination (with liveness), Fastify coalesced publication, and L1+Redis drain/flush lifecycle in TLA+ (TLC), `pnpm run verify:trace` to check live Redis+Lua+L1 execution traces against `AdaptiveCacheFencing.tla` in TLC, `pnpm run verify:lean` to check the unbounded Lean 4 proofs for TTL policies, HTTP cacheability & key-framing injectivity, barrier/epoch/lock algebra, and payload/Lua Taylor bounds, or `pnpm run verify:formal` to run the TLA+ and Lean 4 suites together.
+The [formal verification guide](https://github.com/0xdoublesharp/adaptive-cache/blob/main/formal/README.md) explains the freshness guarantees, when the cache minimizes source reads, and why an unannounced change can still produce an outdated hit.
+
+- `pnpm run verify:formal` runs both the TLA+ models and Lean 4 proofs.
+- `pnpm run verify:tla` checks periodic learning, source reads, write fencing, revision coherence, tag cleanup, loader locks, Fastify publication and L1 drain behavior.
+- `pnpm run verify:lean` checks prediction error, read optimality, TTL bounds, HTTP policy, key framing, invalidation, locks and payload bounds.
+- `pnpm run verify:trace` compares live Redis, L1 and clustered LRU executions with the TLA+ models.
 
 `pnpm run bench:lru` measures primary-process and real worker-process clustered LRU operations, with and without local L1. It also checks retained worker invalidation and delivered IPC requests under backpressure. See the [clustered-LRU evaluation](docs/lru-cache-clustered-2.1.1.md) for a historical comparison and measurement method.
 

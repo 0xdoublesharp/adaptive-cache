@@ -8,10 +8,11 @@ const gzip = promisify(zlib.gzip)
 const CODEC_PREFIX = 'adaptive-cache:v2:'
 const DEFAULT_MAX_DECODED_BYTES = 64 * 1024 * 1024
 
-const enforcePayloadSize = (raw: string, maxDecodedBytes: number) => {
-  if (Buffer.byteLength(raw, 'utf8') > maxDecodedBytes)
+const boundedPayloadSize = (raw: string, maxDecodedBytes: number) => {
+  const size = Buffer.byteLength(raw, 'utf8')
+  if (size > maxDecodedBytes)
     throw new RangeError(`Cache payload exceeds compression.maxDecodedBytes (${maxDecodedBytes})`)
-  return raw
+  return size
 }
 
 const sliceBoundedRaw = (encoded: string, start: number, maxDecodedBytes: number) => {
@@ -82,19 +83,18 @@ const isCompressed = (value: any) => {
 
 export async function encode(data: any, options: AdaptiveCacheOptions, raw: string): Promise<string> {
   const maxDecodedBytes = options.compression?.maxDecodedBytes ?? DEFAULT_MAX_DECODED_BYTES
-  enforcePayloadSize(raw, maxDecodedBytes)
+  const size = boundedPayloadSize(raw, maxDecodedBytes)
   const settings = options.compression
-  if (!settings) return options.compress === false ? raw : zlib.gzipSync(Buffer.from(raw)).toString('base64')
-  const bytes = Buffer.from(raw)
+  if (!settings) return options.compress === false ? raw : zlib.gzipSync(raw).toString('base64')
   if (
     options.compress === false ||
-    bytes.length < (settings.minBytes ?? 0) ||
+    size < (settings.minBytes ?? 0) ||
     (settings.skipCompressed && isCompressed(data))
   ) {
     return CODEC_PREFIX + 'json:' + raw
   }
-  const compressed = (settings.async ? await gzip(bytes) : zlib.gzipSync(bytes)).toString('base64')
-  return settings.onlyIfSmaller && Buffer.byteLength(compressed) >= bytes.length
+  const compressed = (settings.async ? await gzip(raw) : zlib.gzipSync(raw)).toString('base64')
+  return settings.onlyIfSmaller && compressed.length >= size
     ? CODEC_PREFIX + 'json:' + raw
     : CODEC_PREFIX + 'gzip:' + compressed
 }
@@ -122,7 +122,8 @@ export async function decode(encoded: string, options: AdaptiveCacheOptions): Pr
       ).toString('utf8')
     }
   }
-  return decodePayload(enforcePayloadSize(raw, maxDecodedBytes))
+  boundedPayloadSize(raw, maxDecodedBytes)
+  return decodePayload(raw)
 }
 
 const isJsonContentType = (value: unknown): boolean => {

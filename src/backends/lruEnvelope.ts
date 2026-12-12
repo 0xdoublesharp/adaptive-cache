@@ -4,7 +4,7 @@ import type {
   AdaptiveCacheTtlPolicy,
   AdaptiveCacheTtlPolicyState,
 } from '../types'
-import { calculatePolicyTTL } from '../ttlCalculation'
+import { calculatePolicyTTL, storageDurations } from '../ttlCalculation'
 
 export const METADATA_SIZE_OVERHEAD_BYTES = 512
 const ENVELOPE_STRUCTURE_OVERHEAD_BYTES = 256
@@ -46,41 +46,20 @@ export const calculateNextMetadata = (
   if (previous && namespaceGeneration !== undefined && previous.namespaceGeneration !== namespaceGeneration)
     previous = undefined
   const isChanged = !previous || previous.hash !== hash
-  let dataTTL = toFiniteNumber(previous?.dataTTL, initialTTL)
-  let lastChanged = toFiniteNumber(previous?.lastChanged, 0)
-  let changeCount = toFiniteNumber(previous?.changeCount, 0)
-
-  let ttlPolicyState: AdaptiveCacheTtlPolicyState | undefined
-  if ((ttlPolicy && ttlPolicy.type !== 'adaptive') || previous?.ttlPolicyState) {
-    const calculated = calculatePolicyTTL(
-      dataTTL,
-      previous?.ttlPolicyState,
-      isChanged,
-      hash,
-      initialTTL,
-      maxTTL,
-      ttlPolicy || { type: 'adaptive' },
-      nowMs,
-    )
-    dataTTL = calculated.dataTTL
-    ttlPolicyState = calculated.ttlPolicyState
-  } else if (!isChanged) {
-    if (dataTTL >= maxTTL) {
-      dataTTL = maxTTL
-    } else {
-      const decayFactor = 1.0 - Math.min(0.9, changeCount * 0.01)
-      const increaseFactor = Math.max(0, ttlScaling - 1)
-      const increase = Math.ceil(Math.floor(dataTTL * increaseFactor) * decayFactor)
-      dataTTL = Math.max(initialTTL, Math.min(dataTTL + increase, maxTTL))
-    }
-  } else {
-    dataTTL = initialTTL
-  }
-
-  if (isChanged) {
-    changeCount += 1
-    lastChanged = Math.floor(nowMs / 1000)
-  }
+  const changeCount = toFiniteNumber(previous?.changeCount, 0) + Number(isChanged)
+  const lastChanged = previous && !isChanged ? toFiniteNumber(previous.lastChanged, 0) : Math.floor(nowMs / 1000)
+  const { dataTTL, ttlPolicyState } = calculatePolicyTTL({
+    previousTTL: toFiniteNumber(previous?.dataTTL, initialTTL),
+    previousState: previous?.ttlPolicyState,
+    changed: isChanged,
+    changeCount,
+    hash,
+    initialTTL,
+    maxTTL,
+    ttlScaling,
+    policy: ttlPolicy,
+    nowMs,
+  })
   return { dataTTL, lastChanged, changeCount, changed: isChanged, ...(ttlPolicyState ? { ttlPolicyState } : {}) }
 }
 
@@ -95,29 +74,39 @@ export function metadataFromEnvelope(envelope: LruEnvelope): AdaptiveCacheMetada
   }
 }
 
+export function withPeriodicDeadline(state: AdaptiveCacheTtlPolicyState, freshUntil: number) {
+  return { ...state, growAfterMs: Math.min(state.growAfterMs ?? Infinity, Math.floor(freshUntil)) }
+}
+
 export function createEnvelope(
   input: AdaptiveCacheBackendUpdateInput,
   metadata: Required<Pick<AdaptiveCacheMetadata, 'dataTTL' | 'lastChanged' | 'changeCount' | 'hash'>> &
     Pick<LruEnvelope, 'ttlPolicyState' | 'namespaceGeneration'>,
 ): LruEnvelope {
   const dataTTL = Math.min(input.maxTTL, toFiniteNumber(metadata.dataTTL, input.initialTTL))
-  const freshTTL = dataTTL * (1 - Math.random() * (input.ttlJitter || 0))
+  const factor = 1 - Math.random() * (input.ttlJitter || 0)
+  const { freshMs, retentionMs } = storageDurations(dataTTL, factor, input.staleTTL || 0)
   const now = Date.now()
+  const freshUntil = now + freshMs
+  const ttlPolicyState =
+    metadata.ttlPolicyState && input.ttlPolicy?.type === 'periodic'
+      ? withPeriodicDeadline(metadata.ttlPolicyState, freshUntil)
+      : metadata.ttlPolicyState
 
   return {
     encodedData: input.encodedData,
     writeToken: input.writeToken,
     hash: metadata.hash,
     ...(metadata.namespaceGeneration ? { namespaceGeneration: metadata.namespaceGeneration } : {}),
-    ...(metadata.ttlPolicyState ? { ttlPolicyState: metadata.ttlPolicyState } : {}),
+    ...(ttlPolicyState ? { ttlPolicyState } : {}),
     dataTTL,
     lastChanged: toFiniteNumber(metadata.lastChanged, 0),
     changeCount: toFiniteNumber(metadata.changeCount, 0),
     tags: input.tags,
     createdAt: now,
     updatedAt: now,
-    expiresAt: now + (freshTTL + (input.staleTTL || 0)) * 1000,
-    freshUntil: now + freshTTL * 1000,
+    expiresAt: now + retentionMs,
+    freshUntil,
     prefix: input.redisPrefix,
   }
 }

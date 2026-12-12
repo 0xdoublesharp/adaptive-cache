@@ -49,6 +49,22 @@ it('clones mutable HTTP bodies without losing buffers, undefined, or own prototy
   expect(original.__proto__.own).toBe(true)
 })
 
+it('bounds binary property inspection while preserving ordinary binary eligibility', () => {
+  expect(isCacheableHttpBody(Buffer.alloc(256 * 1024 + 1))).toBe(false)
+  expect(isCacheableHttpBody(Buffer.from('ordinary'))).toBe(true)
+  expect(isCacheableHttpBody(Object.assign(Buffer.from('ordinary'), { metadata: true }))).toBe(false)
+})
+
+it('retains attachment names previously stored as policy header metadata', () => {
+  const disposition = 'attachment; filename="report.txt"'
+  const stored = {
+    ...encodeHttpResponse('body', 200, 'text/plain'),
+    policyHeaders: { 'content-disposition': disposition },
+  }
+  const decoded = decodeHttpResponse(stored)
+  expect(cachedPolicyResponse(decoded).getHeader('Content-Disposition')).toBe(disposition)
+})
+
 describe('HTTP cache key canonicalization', () => {
   it('canonicalizes nested object keys inside ordered arrays without modifying input', () => {
     const original = { z: [{ b: 2, a: 1 }, 'tail'], a: { y: true, x: false } }

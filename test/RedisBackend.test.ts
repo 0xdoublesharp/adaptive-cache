@@ -227,6 +227,33 @@ describe('RedisAdaptiveCacheBackend', () => {
     ])
   })
 
+  it.each([undefined, () => ({})])('uses scalar reads when the client lacks a Lua pipeline', async (pipeline) => {
+    const client = { pipeline, adaptiveCacheFetch: vi.fn().mockResolvedValue(['raw', 5]) }
+    const backend = new RedisAdaptiveCacheBackend(client as never, logger())
+    const entry = {
+      key: 'legacy',
+      dataKey: 'legacydata',
+      metaKey: 'legacymeta',
+      redisPrefix: '',
+      includeDebugHeaders: false,
+    }
+    expect(await backend.fetchMany([entry, entry])).toMatchObject([{ encodedData: 'raw' }, { encodedData: 'raw' }])
+    expect(client.adaptiveCacheFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([[null], [[]]])('rejects missing Redis pipeline replies', async (replies) => {
+    const pipeline = { adaptiveCacheFetch: vi.fn(), exec: vi.fn().mockResolvedValue(replies) }
+    const backend = new RedisAdaptiveCacheBackend({ pipeline: () => pipeline } as never, logger())
+    const entry = {
+      key: 'legacy',
+      dataKey: 'legacydata',
+      metaKey: 'legacymeta',
+      redisPrefix: '',
+      includeDebugHeaders: false,
+    }
+    await expect(backend.fetchMany([entry])).rejects.toThrow('Redis fetch pipeline returned an unexpected reply count')
+  })
+
   it('should fall back to the first Lua path candidate when no Lua path exists', () => {
     const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(false)
     const readSpy = vi.spyOn(fs, 'readFileSync').mockReturnValue('-- mocked lua')
@@ -283,10 +310,11 @@ describe('RedisAdaptiveCacheBackend', () => {
     })
   })
 
-  it('should leave metadata empty when old fetch tuples have no metadata hash', async () => {
+  it.each([false, true])('leaves metadata empty without a metadata hash (legacy tuple: %s)', async (legacy) => {
     const redis = new FakeRedis()
     await redis.set('old-empty-keydata', 'raw', 'EX', 30)
-    redis.adaptiveCacheFetch = vi.fn(async () => ['raw', 30, null, null, null, null]) as any
+    redis.adaptiveCacheFetch = vi.fn(async () => (legacy ? ['raw', 30] : ['raw', 30, null, null, null, null])) as any
+    const metadata = vi.spyOn(redis, 'hgetall')
     const backend = new RedisAdaptiveCacheBackend(redis as any, logger())
 
     const hit = await backend.fetch({
@@ -298,6 +326,7 @@ describe('RedisAdaptiveCacheBackend', () => {
     })
 
     expect(hit?.metadata).toBeUndefined()
+    expect(metadata).toHaveBeenCalledTimes(legacy ? 1 : 0)
   })
 
   it('should quit owned Redis clients', async () => {

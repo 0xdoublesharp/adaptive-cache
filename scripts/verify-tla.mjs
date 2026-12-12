@@ -8,6 +8,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tlaDir = path.join(root, 'formal', 'tla')
 
 const specs = [
+  { name: 'PeriodicLearning', tla: 'PeriodicLearning.tla', cfg: 'PeriodicLearning.cfg', liveness: false },
+  { name: 'PeriodicSeconds', tla: 'PeriodicLearning.tla', cfg: 'PeriodicSeconds.cfg', liveness: false },
+  { name: 'FreshReadOptimality', tla: 'FreshReadOptimality.tla', cfg: 'FreshReadOptimality.cfg', liveness: true },
   { name: 'AdaptiveCacheFencing', tla: 'AdaptiveCacheFencing.tla', cfg: 'AdaptiveCacheFencing.cfg', liveness: false },
   {
     name: 'CacheLoaderCoordination',
@@ -78,6 +81,7 @@ if (isMain) {
       console.log(`\n=== TLC: ${spec.name} (${spec.liveness ? 'safety + liveness' : 'safety'}) ===`)
       const args = [
         '-XX:+UseParallelGC',
+        `-Djava.io.tmpdir=${metadir}`,
         '-cp',
         jar,
         'tlc2.TLC',

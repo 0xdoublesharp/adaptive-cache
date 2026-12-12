@@ -29,7 +29,7 @@ const expressMiddleware = adaptiveExpressCache({
 })
 express().use(expressMiddleware)
 void expressMiddleware.clear({} as Request)
-const plugin = adaptiveFastifyCache({ backend: 'clustered-lru', ttlPolicy: policy })
+const plugin = adaptiveFastifyCache({ backend: 'clustered-lru', ttlPolicy: { type: 'periodic' } })
 void fastify().register(plugin)
 void plugin.clear({} as FastifyRequest)
 const state: AdaptiveCacheTtlPolicyState = {
@@ -62,5 +62,12 @@ const checkRawRedisTTL = async (redis: Redis) => {
   void ttl
   // @ts-expect-error Raw RESP TTLs require conversion before arithmetic.
   result[1].toFixed(2)
+  const refresh = await redis.shouldRefreshCache('lastUpdate', 'lock', 100, 10, 1000, 'owner', 0)
+  if (refresh[0] === 'EXISTS') {
+    const refreshTTL: string | number = refresh[1]
+    void refreshTTL
+    // @ts-expect-error Raw RESP refresh TTLs also require conversion.
+    refresh[1].toFixed(2)
+  }
 }
 void checkRawRedisTTL

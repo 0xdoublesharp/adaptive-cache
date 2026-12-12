@@ -3,6 +3,7 @@ import express from 'express'
 import request from 'supertest'
 import Fastify from 'fastify'
 import { setImmediate, setTimeout as realTimeout } from 'node:timers/promises'
+import { performance } from 'node:perf_hooks'
 import { adaptiveExpressCache } from '../src/AdaptiveExpressCache'
 import { adaptiveFastifyCache } from '../src/AdaptiveFastifyCache'
 import { controlledCache } from './helpers/httpFixtures'
@@ -105,6 +106,7 @@ describe('HTTP review regressions', () => {
           close = () => app.close()
         }
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+        vi.spyOn(performance, 'now').mockReturnValue(0)
         const response = get()
         try {
           await entered.promise

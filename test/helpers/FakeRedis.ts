@@ -1,4 +1,5 @@
-import { calculateNextMetadata } from '../../src/backends/lruEnvelope'
+import { calculateNextMetadata, withPeriodicDeadline } from '../../src/backends/lruEnvelope'
+import { storageDurations } from '../../src/ttlCalculation'
 import { randomUUID } from 'node:crypto'
 import { URL } from 'node:url'
 
@@ -89,7 +90,7 @@ export class FakeRedis {
   }
 
   async setnx(key: string, value: string) {
-    if (await this.exists(key)) return 0
+    if (this.hasKey(key)) return 0
     await this.set(key, value)
     return 1
   }
@@ -143,13 +144,17 @@ export class FakeRedis {
   }
 
   async exists(key: string) {
+    return this.hasKey(key) ? 1 : 0
+  }
+
+  private hasKey(key: string) {
     this.expireKey(key)
-    return this.stores.values.has(key) ||
+    return (
+      this.stores.values.has(key) ||
       this.stores.hashes.has(key) ||
       this.stores.sets.has(key) ||
       this.stores.sortedSets.has(key)
-      ? 1
-      : 0
+    )
   }
 
   async hgetall(key: string) {
@@ -211,10 +216,19 @@ export class FakeRedis {
         commands.push(() => this.del(...keys))
         return this
       },
-      exec: async () => {
-        for (const command of commands) await command()
-        return commands.map(() => [null, 'OK'])
+      adaptiveCacheFetch: (dataKey: string, allowStale: string) => {
+        commands.push(() => this.adaptiveCacheFetch(dataKey, allowStale))
       },
+      exec: () =>
+        Promise.all(
+          commands.map(async (command) => {
+            try {
+              return [null, await command()]
+            } catch (error) {
+              return [error, undefined]
+            }
+          }),
+        ),
     }
   }
 
@@ -301,13 +315,14 @@ export class FakeRedis {
     const maxTTL = Number(maxTTLString)
     const ttlScaling = Number(ttlScalingString)
     const meta = resetMetadata ? {} : await this.hgetall(metaKey)
+    const policy = JSON.parse(policyJSON)
     const calculated = calculateNextMetadata(
       { ...meta, ttlPolicyState: meta.ttlPolicyState ? JSON.parse(meta.ttlPolicyState) : undefined },
       hash,
       initialTTL,
       maxTTL,
       ttlScaling,
-      JSON.parse(policyJSON),
+      policy,
       Date.now(),
     )
     const { lastChanged, changeCount, changed: isChanged } = calculated
@@ -315,10 +330,11 @@ export class FakeRedis {
     const freshSeconds = dataTTL * Number(jitterFactor)
     const staleSeconds = Number(staleTTLString)
     if (!(freshSeconds > -Infinity && staleSeconds > -Infinity)) throw new Error('Invalid adaptive cache data expiry')
-    const freshTTL = Math.max(0.001, freshSeconds)
+    const { freshMs, retentionMs: retention } = storageDurations(dataTTL, Number(jitterFactor), staleSeconds)
     const now = Date.now()
-    const freshUntil = now + Math.floor(freshTTL * 1000)
-    const retention = Math.max(1, Math.floor((freshTTL + Math.max(0, staleSeconds)) * 1000))
+    const freshUntil = now + freshMs
+    if (policy.type === 'periodic' && calculated.ttlPolicyState)
+      calculated.ttlPolicyState = withPeriodicDeadline(calculated.ttlPolicyState, freshUntil)
     const metaPttlMs = Math.floor(Number(metaTTLString) * 1000)
     if (!(metaPttlMs >= 1 && metaPttlMs <= 2147483647000)) throw new Error('Invalid adaptive cache metadata expiry')
     if (!(retention >= 1 && retention <= 2147483647000)) throw new Error('Invalid adaptive cache data expiry')
@@ -394,6 +410,14 @@ export class FakeRedis {
     barrierUUID = randomUUID(),
     namespaceUUID = randomUUID(),
   ) {
+    if (operation === 'capture') {
+      const keys = [legacyKey, prefix + '__adaptive:barrier', prefix + '__adaptive:namespace']
+      // Snapshot immediately, before yielding to a queued invalidation.
+      const writes = keys.map((control, index) => this.setnx(control, key + '-' + (index + 1)))
+      const controls = this.mget(...keys)
+      await Promise.all(writes)
+      return controls
+    }
     const tags = operation === 'namespace' || operation === 'clear' ? [] : JSON.parse(tagsJSON)
     if (operation !== 'namespace' && operation !== 'clear' && tags.length === 0) return []
     const barrier = prefix ? prefix + '__adaptive:barrier' : legacyKey

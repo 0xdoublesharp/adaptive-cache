@@ -28,6 +28,17 @@ Default HTTP identity excludes only scalar `refresh=true`. Other refresh values 
 
 These version-specific notes describe changes from earlier releases. Use the current feature documentation for a new installation.
 
+### Upgrading to 0.6.0
+
+Version 0.6.0 adds an optional policy for scheduled updates and changes HTTP cache eligibility and tag storage. See the [0.6.0 changelog](../CHANGELOG.md#060---2026-12-11) for the full release notes.
+
+- Unchanged data can now grow past sub-second TTLs and small positive scaling increments. Use `ttlScaling: 1` for a fixed default-policy lifetime. Upgrade all writers of a key before enabling the optional [periodic policy](ttl-policies.md#periodic-sources) and confirm any custom backend implements it.
+- Install `@0xdoublesharp/lru-cache-clustered@^2.1.6` for either LRU backend. The Redis dependency now starts at `ioredis@6.1.1`. Omit `backend` to use Redis. Unknown names, including the empty string, now throw during construction.
+- Expect conditional GETs, including `If-None-Match` and `If-Modified-Since`, to bypass lookup and storage. Express applications that previously served a cached `304` will see additional requests at the origin, which evaluates validators against its current representation.
+- Binary HTTP bodies larger than 256 KiB bypass storage and request coalescing. The direct cache API retains its separate serialized payload limit.
+- Both HTTP adapters wait for a successful send before storing handler output. Call `flush()` before closing an owned adapter if pending responses must be stored. Fastify runs cache lookups after the entire `preHandler` chain.
+- When rolling out tag-index changes, upgrade all writers and invalidators together or use a new prefix. The new version reads legacy indexes, but older versions cannot enumerate new indexes for physical cleanup.
+
 ### Upgrading to 0.5.0
 
 Version 0.5.0 hardens core loader coordination, Redis Lua and L1 invalidation, HTTP isolation and privacy, adds formal TLA+ and Lean 4 verification, and updates optional clustered-LRU support to `2.1.5`. See the [0.5.0 changelog](../CHANGELOG.md#050---2026-11-23) for the full release notes.

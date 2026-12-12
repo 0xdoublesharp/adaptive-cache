@@ -1,4 +1,4 @@
-import Redis from 'ioredis'
+import type { Redis } from 'ioredis'
 import { constants as bufferConstants } from 'node:buffer'
 import crypto from 'node:crypto'
 import { performance } from 'node:perf_hooks'
@@ -175,10 +175,13 @@ export class AdaptiveCache {
       return options.backend
     }
 
-    const backendName = options.backend || 'redis'
+    const backendName = options.backend ?? 'redis'
 
     if (backendName === 'clustered-lru') {
       return new ClusteredLruAdaptiveCacheBackend(options.lru, this.logger)
+    }
+    if (backendName !== 'redis' && backendName !== 'l1-redis') {
+      throw new TypeError(`Unknown cache backend: ${String(backendName)}`)
     }
 
     const ownsClient = !client
@@ -345,6 +348,7 @@ export class AdaptiveCache {
     options: AdaptiveCacheSetOptions = {},
     lease?: { lockKey: string; lockValue: string },
     beforeUpdate?: () => void,
+    capturedWriteToken?: PromiseSettledResult<string | undefined>,
   ) {
     validateSettings(options)
     const tags = normalizeCacheTags(options.tags ?? [], 'Cache write').tags
@@ -355,7 +359,9 @@ export class AdaptiveCache {
       const staleTTL = options.staleTTL ?? staleRetention(this.options)
       validateRetention(initialTTL, maxTTL, staleTTL)
       validateTtlPolicySeed(this.ttlPolicy, Math.min(initialTTL, maxTTL))
-      const writeToken = options.writeToken ?? (await this.backend.captureWriteToken?.(this.getKeyPrefix()))
+      if (capturedWriteToken?.status === 'rejected') throw capturedWriteToken.reason
+      const writeToken =
+        options.writeToken ?? capturedWriteToken?.value ?? (await this.backend.captureWriteToken?.(this.getKeyPrefix()))
       if (this.options.compression?.async && writeToken === undefined)
         throw new Error('Backend does not support captureWriteToken required for asynchronous encoding')
       // Hash and encode one snapshot so getters/toJSON cannot change the stored
@@ -436,12 +442,16 @@ export class AdaptiveCache {
       return new Map(await Promise.all(keys.map(async (key) => [key, await this.get<T>(key, options)] as const)))
     const inputs = keys.map((key) => this.fetchInput(key, options))
     // Defer custom backend execution until every per-key read is tracked for close().
-    const batch = Promise.resolve().then(() => this.backend.fetchMany!(inputs))
+    const errors = new Map<number, unknown>()
+    const batch = Promise.resolve().then(() =>
+      this.backend.fetchMany!(inputs, (index, error) => errors.set(index, error)),
+    )
     const reads = inputs.map(({ key }, index) =>
       this.track(() =>
         this.read<T>(key, options, async () => {
           const results = await batch
           if (results.length !== inputs.length) throw new Error('Backend fetchMany result length must match inputs')
+          if (errors.has(index)) throw errors.get(index)
           return results[index]
         }),
       ).then((hit) => [key, hit] as const),
@@ -453,7 +463,22 @@ export class AdaptiveCache {
     entries: Array<{ key: string; data: unknown; options?: AdaptiveCacheSetOptions }>,
   ): Promise<void> {
     this.assertOpen()
-    await settleBatch(entries.map(({ key, data, options }) => this.set(key, data, options)))
+    const writesByKey = new Map<string, Promise<unknown>>()
+    const writes = entries.map(({ key, data, options }) => {
+      const previous = writesByKey.get(key)
+      const write = this.track(async () => {
+        if (!previous) return this.write(key, data, options)
+        // Fence queued duplicates before the preceding write can be invalidated.
+        const capture = (async () => {
+          if (options?.writeToken === undefined) return this.backend.captureWriteToken?.(this.getKeyPrefix())
+        })()
+        const [captured] = await Promise.allSettled([capture, previous])
+        return this.write(key, data, options, undefined, undefined, captured)
+      })
+      writesByKey.set(key, write)
+      return write
+    })
+    await settleBatch(writes)
   }
 
   public async clearMany(keys: string[]): Promise<void> {
@@ -465,7 +490,11 @@ export class AdaptiveCache {
     this.assertOpen()
     if (!this.backend.invalidateNamespace) throw new Error('Backend does not support namespace invalidation')
     return this.track(async () => {
-      await this.backend.invalidateNamespace!(this.getKeyPrefix())
+      try {
+        await this.backend.invalidateNamespace!(this.getKeyPrefix())
+      } finally {
+        await this.loader.forgetAll()
+      }
       this.emit({ type: 'invalidate', reason: 'namespace' })
     })
   }
@@ -474,7 +503,11 @@ export class AdaptiveCache {
     this.assertOpen()
     const normalized = normalizeCacheTags(tags, 'Cache invalidation').tags
     return this.track(async () => {
-      await this.backend.invalidateTags(normalized, this.getKeyPrefix())
+      try {
+        await this.backend.invalidateTags(normalized, this.getKeyPrefix())
+      } finally {
+        await this.loader.forgetTags(normalized)
+      }
       this.emit({ type: 'invalidate', reason: 'tags' })
     })
   }
@@ -482,7 +515,11 @@ export class AdaptiveCache {
   public async clear(key: string) {
     this.assertOpen()
     return this.track(async () => {
-      await this.backend.clear(key, key + 'data', key + 'meta', this.getKeyPrefix())
+      try {
+        await this.backend.clear(key, key + 'data', key + 'meta', this.getKeyPrefix())
+      } finally {
+        await this.loader.forget(key)
+      }
       this.emit({ type: 'invalidate', key, reason: 'clear' })
     })
   }

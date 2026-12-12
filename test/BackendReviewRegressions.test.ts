@@ -26,6 +26,79 @@ const input = (key = 'review:item:'): AdaptiveCacheBackendUpdateInput => ({
 const fetchInput = (value = input()) => ({ ...value, includeDebugHeaders: true })
 
 describe('clustered LRU review regressions', () => {
+  it('keeps tag indexes separate from valid payload keys', async () => {
+    const backend = new ClusteredLruAdaptiveCacheBackend({ namespace: randomUUID() }, logger)
+    const unrelated = input('review:tag:ordinary')
+    const tagged = { ...input(), tags: ['ordinarydata'] }
+    try {
+      await backend.update(unrelated)
+      await backend.update(tagged)
+      expect(await backend.fetch(fetchInput(unrelated))).toMatchObject({ encodedData: 'value' })
+      expect(await backend.invalidateTags(tagged.tags, tagged.redisPrefix)).toEqual([tagged.key])
+      expect(await backend.fetch(fetchInput(unrelated))).toMatchObject({ encodedData: 'value' })
+      expect(await backend.fetch(fetchInput(tagged))).toBeNull()
+    } finally {
+      await backend.quit()
+    }
+  })
+
+  it.each([false, true])('still invalidates live legacy memberships when array storage is %s', async (arrayIndex) => {
+    const backend = new ClusteredLruAdaptiveCacheBackend({ namespace: randomUUID() }, logger)
+    const entry = { ...input(), tags: ['red'] }
+    try {
+      await backend.update(entry)
+      const cache = await (backend as any).getCache()
+      await cache.delete('review:__adaptive:tag-index:red')
+      await cache.set('review:tag:red', arrayIndex ? [entry.key] : { [entry.key]: Date.now() + 5000 }, {
+        ttl: 5000,
+        size: 256,
+      })
+      const many = vi.spyOn(cache, 'mGet')
+      expect(await backend.invalidateTags(entry.tags, entry.redisPrefix)).toEqual([entry.key])
+      expect(many).toHaveBeenCalledExactlyOnceWith(['review:__adaptive:tag-index:red', 'review:tag:red'], {
+        bypassL1: true,
+      })
+      expect(await backend.fetch(fetchInput(entry))).toBeNull()
+      expect(await backend.invalidateTags(entry.tags, entry.redisPrefix)).toEqual([])
+    } finally {
+      await backend.quit()
+    }
+  })
+
+  it('ignores malformed legacy arrays and indexes that expire after lookup', async () => {
+    const backend = new ClusteredLruAdaptiveCacheBackend({ namespace: randomUUID() }, logger)
+    const unrelated = input()
+    try {
+      await backend.update(unrelated)
+      const cache = await backend['getCache']()
+      await cache.set('review:tag:red', [unrelated.key, 123], { ttl: 5000, size: 256 })
+      expect(await backend.invalidateTags(['red'], unrelated.redisPrefix)).toEqual([])
+
+      await cache.set('review:tag:red', [unrelated.key], { ttl: 5000, size: 256 })
+      vi.spyOn(cache, 'getRemainingTTL').mockResolvedValueOnce(0)
+      expect(await backend.invalidateTags(['red'], unrelated.redisPrefix)).toEqual([])
+      expect(await backend.fetch(fetchInput(unrelated))).toMatchObject({ encodedData: 'value' })
+    } finally {
+      await backend.quit()
+    }
+  })
+
+  it('does not use stale legacy membership to delete a key rewritten under another prefix', async () => {
+    const backend = new ClusteredLruAdaptiveCacheBackend({ namespace: randomUUID() }, logger)
+    const entry = { ...input(), tags: ['red'] }
+    try {
+      await backend.update(entry)
+      const cache = await backend['getCache']()
+      await cache.set('review:tag:red', [entry.key], { ttl: 5000, size: 256 })
+      const current = { ...entry, redisPrefix: 'other:', encodedData: 'replacement' }
+      await backend.update(current)
+      expect(await backend.invalidateTags(['red'], entry.redisPrefix)).toEqual([])
+      expect(await backend.fetch(fetchInput(current))).toMatchObject({ encodedData: 'replacement' })
+    } finally {
+      await backend.quit()
+    }
+  })
+
   it('clears retained metadata when a tagged payload was evicted before invalidation', async () => {
     const backend = new ClusteredLruAdaptiveCacheBackend({ namespace: randomUUID() }, logger)
     try {
@@ -41,7 +114,7 @@ describe('clustered LRU review regressions', () => {
       expect(await cache.get(value.metaKey)).toBeDefined()
       expect(await backend.invalidateTags(['red'], value.redisPrefix)).toEqual([value.key])
       expect(await cache.get(value.metaKey)).toBeUndefined()
-      expect(await cache.get('review:tag:red')).toBeUndefined()
+      expect(await cache.get('review:__adaptive:tag-index:red')).toBeUndefined()
       expect((await backend.fetch(fetchInput(survivor)))?.encodedData).toBe('value')
       const recreated = await backend.update(value)
       expect(recreated[1]).toBe(5)
@@ -64,37 +137,40 @@ describe('clustered LRU review regressions', () => {
       await backend.update(survivor)
       await backend.update({ ...retagged, tags: ['red'] })
       await backend.update(retagged)
-      const members = await cache.get('review:tag:red', { bypassL1: true })
+      const members = await cache.get('review:__adaptive:tag-index:red', { bypassL1: true })
       // Model obsolete membership from another worker's earlier write.
       await cache.set(
-        'review:tag:red',
+        'review:__adaptive:tag-index:red',
         { ...members, [retagged.key]: Date.now() + 60000 },
         { ttl: 60000, size: 100000 },
       )
-      const survivorIndex = await cache.get('review:tag:shared', { bypassL1: true })
+      const survivorIndex = await cache.get('review:__adaptive:tag-index:shared', { bypassL1: true })
       const set = cache.set.bind(cache)
       const indexWrites: Array<{ key: string; members: number }> = []
       const spy = vi.spyOn(cache, 'set').mockImplementation(async (key: string, value: any, options: any) => {
-        if (key.startsWith('review:tag:')) indexWrites.push({ key, members: Object.keys(value).length })
+        if (key.startsWith('review:__adaptive:tag-index:'))
+          indexWrites.push({ key, members: Object.keys(value).length })
         return set(key, value, options)
       })
       try {
         expect(new Set(await backend.invalidateTags(['red', 'green', 'red'], 'review:'))).toEqual(new Set(keys))
-        expect(await cache.get('review:tag:red', { bypassL1: true })).toBeUndefined()
-        expect(await cache.get('review:tag:green', { bypassL1: true })).toBeUndefined()
-        expect(await cache.get('review:tag:shared', { bypassL1: true })).toEqual({
+        expect(await cache.get('review:__adaptive:tag-index:red', { bypassL1: true })).toBeUndefined()
+        expect(await cache.get('review:__adaptive:tag-index:green', { bypassL1: true })).toBeUndefined()
+        expect(await cache.get('review:__adaptive:tag-index:shared', { bypassL1: true })).toEqual({
           [survivor.key]: survivorIndex[survivor.key],
         })
-        expect(Object.keys(await cache.get('review:tag:blue', { bypassL1: true }))).toEqual([retagged.key])
+        expect(Object.keys(await cache.get('review:__adaptive:tag-index:blue', { bypassL1: true }))).toEqual([
+          retagged.key,
+        ])
         expect((await backend.fetch(fetchInput(survivor)))?.encodedData).toBe('value')
         expect((await backend.fetch(fetchInput(retagged)))?.encodedData).toBe('value')
         for (const key of keys) {
           expect(await cache.get(key + 'data', { bypassL1: true })).toBeUndefined()
           expect(await cache.get(key + 'meta', { bypassL1: true })).toBeUndefined()
         }
-        expect(indexWrites.filter(({ key }) => key === 'review:tag:red')).toHaveLength(0)
-        expect(indexWrites.filter(({ key }) => key === 'review:tag:green')).toHaveLength(0)
-        expect(indexWrites.filter(({ key }) => key === 'review:tag:shared')).toHaveLength(1)
+        expect(indexWrites.filter(({ key }) => key === 'review:__adaptive:tag-index:red')).toHaveLength(0)
+        expect(indexWrites.filter(({ key }) => key === 'review:__adaptive:tag-index:green')).toHaveLength(0)
+        expect(indexWrites.filter(({ key }) => key === 'review:__adaptive:tag-index:shared')).toHaveLength(1)
         expect(indexWrites.reduce((total, write) => total + write.members, 0)).toBe(1)
       } finally {
         spy.mockRestore()
@@ -143,7 +219,9 @@ describe('clustered LRU review regressions', () => {
       expect(await invalidating).toEqual([value.key])
       await updating
       expect((await writer.fetch(fetchInput(value)))?.encodedData).toBe('new')
-      expect(Object.keys(await cache.get('review:tag:shared', { bypassL1: true }))).toEqual([value.key])
+      expect(Object.keys(await cache.get('review:__adaptive:tag-index:shared', { bypassL1: true }))).toEqual([
+        value.key,
+      ])
     } finally {
       release()
       await Promise.allSettled([invalidating, updating])
@@ -169,6 +247,20 @@ describe('real Redis review contracts', () => {
   afterAll(async () => {
     await client?.quit()
     await container?.stop()
+  })
+
+  it('preserves Redis payloads whose keys match a legacy tag index', async () => {
+    const unrelated = input('review:tag:ordinary')
+    const tagged = { ...input(), tags: ['ordinarydata'] }
+    await redis.update(unrelated)
+    await redis.update(tagged)
+    expect((await redis.update(tagged))[0]).toBe('CACHED')
+    await redis.clear(tagged.key, tagged.dataKey, tagged.metaKey, tagged.redisPrefix)
+    expect(await redis.fetch(fetchInput(tagged))).toBeNull()
+    await redis.update(tagged)
+    expect(await redis.invalidateTags(tagged.tags, tagged.redisPrefix)).toEqual([tagged.key])
+    expect(await redis.fetch(fetchInput(tagged))).toBeNull()
+    expect(await redis.fetch(fetchInput(unrelated))).toMatchObject({ encodedData: 'value' })
   })
 
   it('reads healthy Redis while its invalidation subscription remains stalled', async () => {

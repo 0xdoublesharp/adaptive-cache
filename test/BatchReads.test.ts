@@ -62,6 +62,45 @@ const lru = (extra = {}) => {
 }
 
 describe('batched public reads', () => {
+  it('counts only failed commands as errors and does not re-fetch missing metadata from a full Redis reply', async () => {
+    const failure = new Error('command failed')
+    const metadata = vi.fn(async () => ({}))
+    const full = ['"ok"', 10, null, null, null, null, 0, 0, null, 10000]
+    const exec = vi
+      .fn()
+      .mockResolvedValueOnce([[failure, undefined], ...Array(99).fill([null, full])])
+      .mockResolvedValueOnce([
+        [null, [null, 0]],
+        [null, full],
+      ])
+    const client = { pipeline: () => ({ adaptiveCacheFetch: vi.fn(), exec }), hgetall: metadata }
+    const cache = new AdaptiveCache({ compress: false, includeDebugHeaders: true, logLevel: 'silent' }, client as never)
+    caches.push(cache)
+    const errors: string[] = []
+    cache.onEvent(({ type, key }) => {
+      if (type === 'error') errors.push(key!)
+    })
+    await expect(cache.getMany(['bad', ...Array(99).fill('good'), 'absent', 'last'])).rejects.toBe(failure)
+    await cache.flush()
+    expect(errors).toEqual(['bad'])
+    expect(cache.getStats().counters).toMatchObject({ error: 1, hit: 100, miss: 1 })
+    expect(metadata).not.toHaveBeenCalled()
+  })
+
+  it('isolates transport failures to the affected Redis pipeline', async () => {
+    const failure = new Error('transport failed')
+    const exec = vi
+      .fn()
+      .mockResolvedValueOnce(Array(100).fill([null, [null, 0]]))
+      .mockRejectedValueOnce(failure)
+    const client = { pipeline: () => ({ adaptiveCacheFetch: vi.fn(), exec }) }
+    const cache = new AdaptiveCache({ logLevel: 'silent' }, client as never)
+    caches.push(cache)
+    await expect(cache.getMany([...Array(100).fill('missing'), 'bad'])).rejects.toBe(failure)
+    await cache.flush()
+    expect(cache.getStats().counters).toMatchObject({ error: 1, miss: 100 })
+  })
+
   it('uses one batch while preserving ordered duplicate results, hit shape, decoding, and per-key events', async () => {
     const fetchMany = vi.fn(async () => [result({ id: 1 }), null, result({ id: 3 }), result(false)])
     const backend = custom(fetchMany)
@@ -226,15 +265,44 @@ describe('clustered LRU batch validation', () => {
     await cache.set('a', 1, { maxTTL: 1, staleTTL: 3 })
     const raw = await (backend as any).getCache()
     const envelope = await raw.get('adata')
-    const actual = raw.get.bind(raw)
+    const actual = raw.mGet.bind(raw)
     const now = vi.spyOn(Date, 'now').mockReturnValue(envelope.freshUntil - 1)
-    vi.spyOn(raw, 'get').mockImplementation(async (key, opts) => {
-      const value = await actual(key, opts)
+    vi.spyOn(raw, 'mGet').mockImplementation(async (keys, opts) => {
+      const value = await actual(keys, opts)
       if (opts) now.mockReturnValue(envelope.expiresAt + 1)
       return value
     })
     expect(await cache.get('a', { allowStale: true })).toBeNull()
     expect(cache.getStats().counters.miss).toBe(1)
+  })
+
+  it('validates all scalar controls with one primary batch and skips it for legacy envelopes', async () => {
+    const { backend, cache } = lru()
+    await cache.set('a', 'payload', { tags: ['red', 'blue'] })
+    const raw = await (backend as any).getCache()
+    const single = vi.spyOn(raw, 'get')
+    const many = vi.spyOn(raw, 'mGet')
+
+    expect((await cache.get('a'))?.data).toBe('payload')
+    expect(single).toHaveBeenCalledExactlyOnceWith('adata')
+    expect(many).toHaveBeenCalledExactlyOnceWith(
+      [
+        'batch:__adaptive:namespace',
+        'adata:epoch',
+        'batch:__adaptive:tag-epoch:red',
+        'batch:__adaptive:tag-epoch:blue',
+      ],
+      { bypassL1: true },
+    )
+
+    many.mockClear()
+    await raw.set(
+      'legacydata',
+      { encodedData: '1', expiresAt: Date.now() + 10000, dataTTL: 10, lastChanged: 1, changeCount: 1, hash: 'h' },
+      { size: 100 },
+    )
+    expect(await backend.fetch(input('legacy'))).toMatchObject({ encodedData: '1' })
+    expect(many).not.toHaveBeenCalled()
   })
 
   it('supports empty/all-miss and legacy envelopes without unnecessary control requests', async () => {

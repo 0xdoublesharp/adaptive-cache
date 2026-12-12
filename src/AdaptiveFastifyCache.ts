@@ -11,6 +11,7 @@ import {
   cloneHttpBody,
   cachedPolicyResponse,
   CachedHttpHeaders,
+  getReplayableHttpHeaders,
   HttpResponseTransport,
   watchHttpResponse,
 } from './httpResponse'
@@ -50,13 +51,8 @@ export type FastifyReplyLike = HttpResponseLike & {
 type FastifyRouteReply = FastifyReplyLike & { raw: HttpResponseTransport }
 
 type FastifyInstanceLike = {
-  addHook: (
-    name: 'onRoute' | 'onRequest' | 'onResponse' | 'onError' | 'onClose',
-    handler: (...args: any[]) => unknown,
-  ) => unknown
+  addHook: (name: 'onRoute' | 'onRequest' | 'onError' | 'onClose', handler: (...args: any[]) => unknown) => unknown
 }
-
-type CachePreHandler<Req> = (req: Req, reply: FastifyRouteReply, done: (error?: Error) => void) => unknown
 
 export type AdaptiveFastifyCacheOptions<Req extends FastifyRequestLike = FastifyRequestLike> = AdaptiveCacheOptions &
   HttpPolicyOptions<Req> & {
@@ -91,16 +87,22 @@ const setHitHeaders = (reply: FastifyReplyLike, includeHeaders: boolean, hit: Ad
   }
 }
 
+const captureResponse = (body: unknown, reply: HttpResponseLike) => ({
+  body: cloneHttpBody(normalizeHttpBody(body)),
+  statusCode: reply.statusCode,
+  headers: getReplayableHttpHeaders(reply.getHeaders?.(), reply.getHeader?.('content-type')),
+})
+
 // The final status/headers determine storage policy, while each request must
 // enter Fastify's serialization and send hooks with the original representation.
 const finalizeResponse = (
-  candidate: ReturnType<typeof encodeHttpResponse>,
+  candidate: ReturnType<typeof captureResponse>,
   reply: HttpResponseLike,
   policyHeaders: string[] | undefined,
 ) =>
   Object.assign(
     encodeHttpResponse(
-      decodeHttpResponse(candidate).body,
+      candidate.body,
       reply.statusCode,
       reply.getHeader?.('content-type'),
       reply.getHeaders?.(),
@@ -109,8 +111,8 @@ const finalizeResponse = (
     { fastifyReplay: { statusCode: candidate.statusCode, headers: candidate.headers } },
   )
 
-const replayResponse = (data: any) => ({
-  ...decodeHttpResponse(data),
+const replayResponse = (data: any, response: ReturnType<typeof decodeHttpResponse>) => ({
+  ...response,
   ...(data?.__adaptiveCacheHttpResponse === 1 ? data.fastifyReplay : undefined),
 })
 
@@ -159,13 +161,7 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
       rawHeaders: rawHeaders.get(req),
     })
   const pendingWrites = new Set<Promise<unknown>>()
-  const cacheHits = new WeakSet<FastifyRequestLike>()
   const bypassed = new WeakSet<FastifyRequestLike>()
-  const loaderResponses = new WeakSet<FastifyRequestLike>()
-  const sendStarted = new WeakSet<FastifyRequestLike>()
-  const candidates = new WeakMap<FastifyRequestLike, ReturnType<typeof encodeHttpResponse>>()
-  const cacheKeys = new WeakMap<FastifyRequestLike, string>()
-  const writeTokens = new WeakMap<FastifyRequestLike, string>()
   let closed = false
   let closePromise: Promise<void> | undefined
 
@@ -197,9 +193,9 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
     return closePromise
   }
 
-  const responseCacheable = (req: Req, response: HttpResponseLike) => {
+  const responseCacheable = (req: Req, response: HttpResponseLike, policyResponse = response) => {
     try {
-      return isResponseCacheable(req, response, options)
+      return isResponseCacheable(req, response, options, policyResponse)
     } catch (error) {
       cacheInstance.logger.warn('adaptiveCache response policy failed:', error)
       return false
@@ -209,8 +205,7 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
   const plugin = async (instance: FastifyInstanceLike, registrationOptions: { prefix?: string } = {}) => {
     const prefix = (registrationOptions.prefix || '').replace(/\/$/, '')
     const handleRequest = async (req: Req, reply: FastifyRouteReply) => {
-      const method = req.method?.toUpperCase()
-      if (method && method !== 'GET' && !(loader && method === 'HEAD')) return
+      let sendStarted = false
       const transport = loader ? watchHttpResponse(reply.raw, reply) : undefined
       const { loadOnce, wait, remaining, signal, expire } = createHttpLoader(
         (context) => loader!(req, context),
@@ -218,10 +213,8 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
         transport?.signal,
       )
       const serveBypass = async (diagnostic: 'BYPASS' | 'RETRY' = 'BYPASS') => {
-        bypassed.add(req)
         if (includeHeaders || diagnostic === 'RETRY') reply.header('X-Cache', diagnostic)
         if (loader) {
-          loaderResponses.add(req)
           try {
             return reply.send(await wait(loadOnce))
           } catch (error) {
@@ -249,10 +242,8 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
       try {
         const adaptiveCacheKey = requestCacheKey(req)
         if (!adaptiveCacheKey) return serveBypass()
-        cacheKeys.set(req, adaptiveCacheKey)
 
         if (loader) {
-          loaderResponses.add(req)
           const existing = overrideCache
             ? null
             : await wait(() => cacheInstance.get(adaptiveCacheKey, { allowStale: true }))
@@ -262,7 +253,7 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
               await wait(() => cacheInstance.clear(adaptiveCacheKey))
             } else if (!existing.stale) {
               if (!allowsReplay()) return serveBypass()
-              const response = replayResponse(existing.data)
+              const response = replayResponse(existing.data, cached)
               setHitHeaders(reply, includeHeaders, existing)
               if (response.statusCode) reply.statusCode = response.statusCode
               setCachedHeaders(reply, response.headers)
@@ -308,18 +299,12 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
                     !isCacheableHttpBody(body)
                   )
                     return UNSHAREABLE_HTTP_RESULT
-                  const candidate = encodeHttpResponse(
-                    cloneHttpBody(body),
-                    loaderResponse.statusCode,
-                    loaderResponse.getHeader('content-type'),
-                    loaderResponse.headers,
-                    options.policyHeaders,
-                  )
-                  sendStarted.add(req)
+                  const candidate = captureResponse(body, loaderResponse)
+                  sendStarted = true
                   try {
-                    reply.send(cloneHttpBody(decodeHttpResponse(candidate).body))
+                    reply.send(cloneHttpBody(candidate.body))
                   } catch (error) {
-                    sendStarted.delete(req)
+                    sendStarted = false
                     throw new HttpSourceError(error)
                   }
                   const finalReply = await transport!.completion
@@ -331,7 +316,7 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
               ),
             )
           })
-          if (sendStarted.has(req)) return reply
+          if (sendStarted) return reply
           if (!allowsReplay()) return serveBypass()
           if (value === UNSHAREABLE_HTTP_RESULT) return reply.send(await wait(loadOnce))
           const response = decodeHttpResponse(value)
@@ -339,40 +324,34 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
             await wait(() => cacheInstance.clear(adaptiveCacheKey))
             return reply.send(await wait(loadOnce))
           }
-          const replay = replayResponse(value)
+          const replay = replayResponse(value, response)
           if (replay.statusCode) reply.statusCode = replay.statusCode
           setCachedHeaders(reply, replay.headers)
           return reply.send(cloneHttpBody(replay.body))
         }
 
-        const result = await wait(() => cacheInstance.get(adaptiveCacheKey))
+        const result = overrideCache ? null : await wait(() => cacheInstance.get(adaptiveCacheKey))
         if (!allowsReplay()) return serveBypass()
-        if (result && !overrideCache) {
+        if (result) {
           const response = decodeHttpResponse(result.data)
           if (responseCacheable(req, cachedPolicyResponse(response))) {
-            const replay = replayResponse(result.data)
+            const replay = replayResponse(result.data, response)
             setHitHeaders(reply, includeHeaders, result)
             if (replay.statusCode) reply.statusCode = replay.statusCode
             setCachedHeaders(reply, replay.headers)
-            cacheHits.add(req)
             return reply.send(replay.body)
           }
         }
 
         if (includeHeaders) reply.header('X-Cache', overrideCache ? 'BYPASS' : 'MISS')
         const writeFence = await wait(() => captureWriteToken(cacheInstance))
-        if (!writeFence.writable) {
-          bypassed.add(req)
-          return
-        }
-        if (writeFence.token !== undefined) writeTokens.set(req, writeFence.token)
+        if (writeFence.writable) captureHandlerResponse(req, reply, adaptiveCacheKey, writeFence.token)
       } catch (error) {
-        if (sendStarted.has(req)) return reply
+        if (sendStarted) return reply
         if (loader && (error instanceof HttpSourceError || isHttpLoadCancellation(error)))
           throw unwrapHttpSourceError(error)
         cacheInstance.logger.warn('adaptiveCache failed to fetch data:', error)
         reply.header('X-Cache', 'RETRY')
-        bypassed.add(req)
         if (loader) {
           try {
             return reply.send(await wait(loadOnce))
@@ -387,66 +366,19 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
       rawHeaders.set(req, { ...req.headers })
     })
 
-    instance.addHook(
-      'onRoute',
-      (route: {
-        url: string
-        handler: (this: unknown, ...args: any[]) => unknown
-        preHandler?: CachePreHandler<Req> | CachePreHandler<Req>[]
-      }) => {
-        if (prefix && route.url !== prefix && !route.url.startsWith(prefix + '/')) return
-        const preHandlers = route.preHandler ? [route.preHandler].flat() : []
-        route.preHandler = [
-          ...preHandlers,
-          async (req, reply) => {
-            await handleRequest(req, reply)
-          },
-        ]
-        const originalHandler = route.handler
-        route.handler = function (req: Req, reply: FastifyReplyLike) {
-          // A serializer installed by the skipped handler would be absent on
-          // hits. Preserve its output by leaving this response uncached.
-          const serializer = reply.serializer
-          reply.serializer = function (fn) {
-            bypassed.add(req)
-            return serializer.call(this, fn)
-          }
-          const send = reply.send
-          reply.send = function (body: unknown) {
-            reply.send = send
-            if (cacheKeys.has(req) && !bypassed.has(req) && isCacheableHttpBody(body)) {
-              const candidate = encodeHttpResponse(
-                cloneHttpBody(normalizeHttpBody(body)),
-                reply.statusCode,
-                reply.getHeader?.('content-type'),
-                reply.getHeaders?.(),
-                options.policyHeaders,
-              )
-              candidates.set(req, candidate)
-              body = cloneHttpBody(decodeHttpResponse(candidate).body)
-            }
-            return send.call(this, body)
-          }
-          return originalHandler.call(this, req, reply)
-        }
-      },
-    )
-
-    instance.addHook('onError', async (req: Req) => {
-      bypassed.add(req)
-    })
-
-    instance.addHook('onResponse', async (req: Req, reply: FastifyReplyLike) => {
-      if (req.method && req.method.toUpperCase() !== 'GET') return
-      if (cacheHits.has(req) || bypassed.has(req) || loaderResponses.has(req)) return
-      const candidate = candidates.get(req)
-      if (!candidate) return
-      const adaptiveCacheKey = cacheKeys.get(req)
-      if (!adaptiveCacheKey || !responseCacheable(req, reply)) return
-
-      const response = finalizeResponse(candidate, reply, options.policyHeaders)
-      const update = async () => {
-        const payload = decodeHttpResponse(candidate).body
+    const captureHandlerResponse = (
+      req: Req,
+      reply: FastifyRouteReply,
+      adaptiveCacheKey: string,
+      writeToken?: string,
+    ) => {
+      const update = async (
+        candidate: ReturnType<typeof captureResponse>,
+        finalReply: HttpResponseLike | undefined,
+      ) => {
+        if (!finalReply || closed || bypassed.has(req)) return
+        const response = finalizeResponse(candidate, finalReply, options.policyHeaders)
+        const payload = candidate.body
         let body = payload
         if (typeof payload === 'string') {
           try {
@@ -457,18 +389,75 @@ export const adaptiveFastifyCache = <Req extends FastifyRequestLike = FastifyReq
         }
         let currentMaxTTL = cacheInstance.resolveMaxTTL(cloneHttpBody(body), { maxTTL: options.maxTTL })
         if (typeof options.maxTTL === 'function') cacheInstance.logger.debug('Overriding maxTTL:', currentMaxTTL)
-        if (reply.statusCode === 404) {
+        if (finalReply.statusCode === 404) {
           currentMaxTTL = boundedNegativeTTL(options.negativeTTL, currentMaxTTL) as number
         }
         const requestTags = Array.isArray(tags) ? tags : typeof tags === 'function' ? tags(req) : []
         await cacheInstance.set(adaptiveCacheKey, response, {
           maxTTL: currentMaxTTL,
           tags: requestTags,
-          writeToken: writeTokens.get(req),
-          ...(reply.statusCode === 404 ? { staleTTL: 0 } : {}),
+          writeToken,
+          ...(finalReply.statusCode === 404 ? { staleTTL: 0 } : {}),
         })
       }
-      trackWrite(update().catch((error) => cacheInstance.logger.error('Cache update failed:', error)))
+
+      // Per-response serializers installed inside a handler would be missing on a hit.
+      const serializer = reply.serializer
+      reply.serializer = function (fn) {
+        bypassed.add(req)
+        return serializer.call(this, fn)
+      }
+      const send = reply.send
+      reply.send = function (body: unknown) {
+        reply.send = send
+        if (
+          bypassed.has(req) ||
+          reply.raw.headersSent ||
+          reply.raw.destroyed ||
+          reply.raw.closed ||
+          !isCacheableHttpBody(body)
+        )
+          return send.call(this, body)
+        const candidate = captureResponse(body, reply)
+        // Snapshot at finish before onResponse observers can change headers or
+        // prevent later observers from running. A synchronous throw may lead to
+        // a separate fallback response, so only track a successful send call.
+        const { completion } = watchHttpResponse(
+          reply.raw,
+          reply,
+          cacheInstance.resolveLoadTimeoutMs(options),
+          (snapshot) => responseCacheable(req, snapshot, reply),
+        )
+        const sent = send.call(this, cloneHttpBody(candidate.body))
+        trackWrite(
+          completion
+            .then((finalReply) => update(candidate, finalReply))
+            .catch((error) => cacheInstance.logger.error('Cache update failed:', error)),
+        )
+        return sent
+      }
+    }
+
+    instance.addHook('onRoute', (route: { url: string; handler: (this: unknown, ...args: any[]) => unknown }) => {
+      if (prefix && route.url !== prefix && !route.url.startsWith(prefix + '/')) return
+      const originalHandler = route.handler
+      route.handler = function (req: Req, reply: FastifyRouteReply) {
+        const method = req.method?.toUpperCase()
+        if (method && method !== 'GET' && !(loader && method === 'HEAD')) return originalHandler.call(this, req, reply)
+        // A later onRoute hook may append a preHandler. Only the handler runs
+        // after the whole chain, including authorization and request transforms.
+        return handleRequest(req, reply).then(() => {
+          if (reply.sent || reply.raw.destroyed || reply.raw.closed || loader) return
+          const result = originalHandler.call(this, req, reply)
+          // A synchronous callback-style handler may send later. Fastify treats
+          // a promise resolving to undefined as an immediate empty response.
+          return result === undefined ? reply : result
+        })
+      }
+    })
+
+    instance.addHook('onError', async (req: Req) => {
+      bypassed.add(req)
     })
 
     instance.addHook('onClose', close)

@@ -1,4 +1,4 @@
-import Redis from 'ioredis'
+import type { Redis } from 'ioredis'
 import { AdaptiveCache } from './AdaptiveCache'
 
 // We keep a default instance for backward compatibility and ease of use

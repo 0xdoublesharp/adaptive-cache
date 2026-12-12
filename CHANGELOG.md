@@ -2,6 +2,33 @@
 
 Notable changes by version. See [releases and maintenance](docs/releases.md) for the release workflow and compatibility reference.
 
+## 0.6.0 - 2026-12-11
+
+Version 0.6.0 adds a TTL policy for scheduled updates, reduces Redis round trips, and changes when Express and Fastify cache responses. Review the [0.6.0 upgrade notes](docs/releases.md#upgrading-to-060) before rolling out the new tag indexes or enabling the new policy.
+
+### Added
+
+- Add the opt-in [`periodic` TTL policy](docs/ttl-policies.md#periodic-sources) for feeds and reports that change on a schedule. The default remains `adaptive`.
+- Add Lean proofs of the worst-case timing error for past changes and the minimum source reads for a single cached value with precise invalidation and a fixed age limit. Check periodic learning and fixed-limit reuse with TLA+ and replay Redis and clustered LRU writes against the model.
+
+### Changed
+
+- Send conditional GETs to the origin for validator evaluation. Both HTTP adapters bypass caching for binary bodies larger than 256 KiB.
+- Run Fastify lookups after all route `preHandler` hooks, including those added by later plugins. Capture the response policy before `onResponse` observers run.
+- Pipeline Redis bulk reads, report failures per key, reduce Redis calls on warm L1 hits, and write less metadata on refresh.
+- Read clustered LRU write tokens independently of unrelated writes and bulk cleanup. Fetch current and legacy tag indexes in one primary request per tag.
+- Reject unknown backend names during initialization. Omit `backend` to use Redis.
+- Update the optional `@0xdoublesharp/lru-cache-clustered` peer to `^2.1.6` and `ioredis` to `^6.1.1`. Refresh other dependencies under the seven-day release-age policy.
+
+### Fixed
+
+- Let small growth steps accumulate in the default policy. A five-second TTL with `ttlScaling: 1.1` can now grow to `maxTTL`. EWMA counts changes that reverse between timed observations.
+- Align clustered LRU and Redis expiry and periodic growth deadlines after jitter. Preserve exact millisecond TTLs such as 1.005 seconds and round half-millisecond forecast ties up. Storage uses whole milliseconds with a one-millisecond minimum.
+- Store handler responses only after a successful send in Express and Fastify. Skip disconnected or stalled sends and preserve `Content-Disposition` on hits.
+- Isolate tag indexes from payload keys and keep first-use writes from repopulating invalidated keys. Release invalidated loader locks on the same instance even when tag cleanup fails.
+- Let forced refreshes share source calls without accepting cached results from a waiting loader. Make one lock attempt with `lockWaitTimeoutMs: 0` and preserve input order for duplicate batch writes.
+- Export separate ESM and CommonJS declarations so TypeScript retains the Redis client type in both module formats.
+
 ## 0.5.0 - 2026-11-23
 
 This release hardens L1/Redis invalidation, loader deadlines and fencing, HTTP privacy and key framing, updates `@0xdoublesharp/lru-cache-clustered` to `2.1.5`, and adds TLA+ and Lean 4 formal verification. Review the [0.5.0 upgrade notes](docs/releases.md#upgrading-to-050) before deploying.

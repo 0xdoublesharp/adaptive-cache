@@ -114,10 +114,23 @@ describe('core loader features', () => {
 
 describe('loader failure and lifecycle boundaries', () => {
   it('bounds lock contention without taking over the current owner', async () => {
-    const cache = create({ lockWaitTimeoutMs: 5 })
+    const cache = create()
     const held = await cache.shouldRefresh('adaptive:loader:busy', 0)
     expect(held[0]).toBe('UPDATE')
-    await expect(cache.getOrSet('busy', async () => 'unexpected')).rejects.toThrow('Timed out')
+    const waiting = gate()
+    const unsubscribe = cache.onEvent((event) => {
+      if (event.type === 'lock-contention') waiting.resolve()
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const outcome = expect(cache.getOrSet('busy', async () => 'unexpected')).rejects.toThrow('Timed out')
+      await waiting.promise
+      await vi.advanceTimersByTimeAsync(5000)
+      await outcome
+    } finally {
+      vi.useRealTimers()
+      unsubscribe()
+    }
     expect(await cache.get('busy')).toBeNull()
     if (held[0] === 'UPDATE') await cache.releaseLock('adaptive:loader:busy', held[1])
     expect(await cache.getOrSet('busy', async () => 'retry')).toBe('retry')

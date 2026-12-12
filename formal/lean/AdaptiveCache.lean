@@ -1,4 +1,6 @@
 import AdaptiveCache.TtlPolicies
+import AdaptiveCache.Prediction
+import AdaptiveCache.ReadOptimality
 import AdaptiveCache.HttpPolicy
 import AdaptiveCache.Fencing
 import AdaptiveCache.PayloadBounds

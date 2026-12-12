@@ -76,6 +76,8 @@ describe('Redis audit regressions', () => {
     const key = 'audit:fractional-refresh'
     await client.set(key, '100')
     expect(await backend.shouldRefresh(key, 20, 105, false, 1, 'owner')).toEqual(['EXISTS', 15])
+    expect(await backend.shouldRefresh(key, 5.25, 105, false, 1, 'owner')).toEqual(['EXISTS', 0.25])
+    expect(await client.shouldRefreshCache(key, key + '-lock', 105, 5.25, 1000, 'owner', 0)).toEqual(['EXISTS', '0.25'])
     const refresh = vi.spyOn(client, 'shouldRefreshCache')
     try {
       expect((await backend.shouldRefresh(key, 20, 125, false, 1.0005, 'owner')).slice(0, 2)).toEqual([
@@ -89,6 +91,43 @@ describe('Redis audit regressions', () => {
     const pttl = Number(await client.pttl(key + '-lock'))
     expect(pttl).toBeGreaterThan(800)
     expect(pttl).toBeLessThanOrEqual(1001)
+  })
+
+  it('pipelines aligned Redis fetches in bounded groups and preserves per-key read options', async () => {
+    const entry = input('audit:batch:')
+    const miss = input('audit:batch-missing:')
+    const marker = '@ac-redis:1:'
+    await backend.update({ ...entry, staleTTL: 30 })
+    await backend.fetch(entry)
+    await client.script('FLUSH')
+    const envelope = JSON.parse((await client.get(entry.dataKey))!.slice(marker.length))
+    envelope.freshUntil -= 31_000
+    await client.set(entry.dataKey, marker + JSON.stringify(envelope), 'KEEPTTL')
+    const pipeline = vi.spyOn(client, 'pipeline')
+    try {
+      expect(await backend.fetchMany([])).toEqual([])
+      expect(pipeline).not.toHaveBeenCalled()
+      const reading = backend.fetchMany([
+        entry,
+        { ...entry, allowStale: true },
+        ...Array.from({ length: 99 }, () => miss),
+      ])
+      expect(pipeline).toHaveBeenCalledTimes(2)
+      const results = await reading
+      expect(results).toHaveLength(101)
+      expect(results[0]).toBeNull()
+      expect(results[1]).toMatchObject({ encodedData: 'value', stale: true, metadata: { hash: 'hash' } })
+      expect(results.slice(2).every((value) => value === null)).toBe(true)
+      expect(pipeline).toHaveBeenCalledTimes(2)
+    } finally {
+      pipeline.mockRestore()
+    }
+  })
+
+  it('surfaces Redis command errors from a pipeline', async () => {
+    const entry = input('audit:batch-wrong-type:')
+    await client.sadd(entry.dataKey, 'not a payload')
+    await expect(backend.fetchMany([entry])).rejects.toThrow('WRONGTYPE')
   })
 
   it.each([0, -1, Infinity, NaN, Number.MAX_SAFE_INTEGER])('rejects invalid lease duration %s', async (lease) => {

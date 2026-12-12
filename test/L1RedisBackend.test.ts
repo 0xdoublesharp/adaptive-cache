@@ -156,6 +156,92 @@ describe('L1RedisAdaptiveCacheBackend', () => {
     await backend.quit()
   })
 
+  it('only queries Redis once for a warm hit and leaves control keys uninitialized on a cold miss', async () => {
+    const redis = new FakeRedis()
+    const redisBackend = new RedisAdaptiveCacheBackend(redis as any, logger())
+    const lru = new ClusteredLruAdaptiveCacheBackend({ namespace: namespace('l1-round-trips') }, logger())
+    const backend = new L1RedisAdaptiveCacheBackend(redisBackend, lru, 'adaptive:', logger())
+    const input = {
+      key: 'item:',
+      dataKey: 'item:data',
+      metaKey: 'item:meta',
+      redisPrefix: 'adaptive:',
+      includeDebugHeaders: false,
+      encodedData: 'value',
+      responseHash: 'hash',
+      initialTTL: 5,
+      maxTTL: 60,
+      ttlScaling: 2,
+      metaTTL: 100,
+      tags: [],
+    }
+    const capture = vi.spyOn(redisBackend, 'captureWriteToken')
+    const fetch = vi.spyOn(redisBackend, 'fetch')
+    const validate = vi.spyOn(redisBackend, 'validateRevision')
+    try {
+      expect(await backend.fetch(input)).toBeNull()
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(capture).not.toHaveBeenCalled()
+      expect(validate).not.toHaveBeenCalled()
+
+      await redisBackend.update(input)
+      expect(await backend.fetch(input)).toMatchObject({ encodedData: 'value', layer: 'redis' })
+      expect(capture).toHaveBeenCalledOnce()
+      capture.mockClear()
+      fetch.mockClear()
+
+      expect(await backend.fetch(input)).toMatchObject({ encodedData: 'value', layer: 'l1' })
+      expect(validate).toHaveBeenCalledOnce()
+      expect(capture).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
+
+      const legacy = { ...input, key: 'legacy:', dataKey: 'legacy:data', metaKey: 'legacy:meta' }
+      await redis.set(legacy.dataKey, 'unversioned', 'PX', 5000)
+      expect(await backend.fetch(legacy)).toMatchObject({ encodedData: 'unversioned', layer: 'redis' })
+      expect(capture).not.toHaveBeenCalled()
+    } finally {
+      await backend.quit()
+    }
+  })
+
+  it('skips L1 hydration if the namespace is invalidated while reading the Redis token', async () => {
+    const redis = new FakeRedis()
+    const redisBackend = new RedisAdaptiveCacheBackend(redis as any, logger())
+    const lru = new ClusteredLruAdaptiveCacheBackend({ namespace: namespace('l1-hydration-generation') }, logger())
+    const backend = new L1RedisAdaptiveCacheBackend(redisBackend, lru, 'adaptive:', logger())
+    const input = {
+      key: 'item:',
+      dataKey: 'item:data',
+      metaKey: 'item:meta',
+      redisPrefix: 'adaptive:',
+      includeDebugHeaders: false,
+      encodedData: 'value',
+      responseHash: 'hash',
+      initialTTL: 5,
+      maxTTL: 60,
+      ttlScaling: 2,
+      metaTTL: 100,
+      tags: [],
+    }
+    let release: (token: string) => void = () => {}
+    const capture = vi
+      .spyOn(redisBackend, 'captureWriteToken')
+      .mockImplementationOnce(() => new Promise<string>((resolve) => (release = resolve)))
+    const hydrate = vi.spyOn(lru, 'hydrateFromFetch')
+    try {
+      await redisBackend.update(input)
+      const reading = backend.fetch(input)
+      await vi.waitFor(() => expect(capture).toHaveBeenCalledOnce())
+      await backend.invalidateNamespace(input.redisPrefix)
+      release(await redisBackend.captureWriteToken(input.redisPrefix))
+      expect(await reading).toMatchObject({ encodedData: 'value', layer: 'redis' })
+      expect(hydrate).not.toHaveBeenCalled()
+      expect(await backend.fetch(input)).toBeNull()
+    } finally {
+      await backend.quit()
+    }
+  })
+
   it('should fall through unconfirmed L1 data when Redis async update fails', async () => {
     const redis = new FakeRedis()
     const redisBackend = new RedisAdaptiveCacheBackend(redis as any, logger())

@@ -10,7 +10,8 @@ const leanDir = path.join(root, 'formal', 'lean')
 const elanBin = path.join(os.homedir(), '.elan', 'bin')
 const envPath = fs.existsSync(elanBin) ? `${elanBin}${path.delimiter}${process.env.PATH || ''}` : process.env.PATH || ''
 
-const result = spawnSync('lake', ['build'], {
+// An unfinished proof (sorry) must fail the verification job.
+const result = spawnSync('lake', ['--wfail', 'build'], {
   cwd: leanDir,
   env: { ...process.env, PATH: envPath },
   stdio: 'inherit',

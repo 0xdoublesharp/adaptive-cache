@@ -24,7 +24,8 @@ for _, key in ipairs(members) do
   if remove then
     if old[1] and old[2] then
       for _, oldTag in ipairs(cjson.decode(old[2])) do
-        redis.call('SREM', old[1] .. 'tag:' .. oldTag, key)
+        local legacyKey = old[1] .. 'tag:' .. oldTag
+        if redis.call('TYPE', legacyKey).ok == 'set' then redis.call('SREM', legacyKey, key) end
         redis.call('ZREM', old[1] .. '__adaptive:tag-index:' .. oldTag, key)
       end
     end

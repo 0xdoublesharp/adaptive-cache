@@ -16,6 +16,8 @@ export function normalizeTtlPolicy(policy?: AdaptiveCacheTtlPolicy): Required<Ad
   switch (policy.type) {
     case 'adaptive':
       return { type: 'adaptive' }
+    case 'periodic':
+      return { type: 'periodic' }
     case 'aimd':
       return {
         type: 'aimd',
@@ -35,7 +37,7 @@ export function normalizeTtlPolicy(policy?: AdaptiveCacheTtlPolicy): Required<Ad
         ),
       }
     default:
-      throw new TypeError('ttlPolicy.type must be adaptive, aimd, or ewma')
+      throw new TypeError('ttlPolicy.type must be adaptive, periodic, aimd, or ewma')
   }
 }
 
