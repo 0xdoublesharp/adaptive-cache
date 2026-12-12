@@ -1,6 +1,13 @@
 # TTL policies
 
-Choose from three TTL policies when constructing a cache or an Express/Fastify adapter. The adaptive policy is the default; AIMD and EWMA are opt-in alternatives.
+Choose a TTL policy when constructing a cache or an Express/Fastify adapter.
+
+| Source behavior | Policy |
+| --- | --- |
+| Unknown, bursty, or mostly stable | `adaptive` (default) resets quickly after a change. |
+| Regularly updated feeds, reports, or snapshots | `periodic` learns when the next change is likely. |
+| Growth needs to follow a fixed step | `aimd` increases by a fixed amount and decreases proportionally. |
+| Recent changes should carry more weight | `ewma` estimates a change rate over elapsed time. |
 
 ```typescript
 const cache = new AdaptiveCache({
@@ -10,11 +17,41 @@ const cache = new AdaptiveCache({
 })
 ```
 
-Policies operate on successful writes, comparing content fingerprints. Reading a hit does not update the observations. The effective maximum still comes from `maxTTL`, including dynamic and per-write limits. Negative entries retain their shorter cap. Jitter shortens the fresh lifetime after policy calculation and does not alter the learned TTL. Stale retention remains a separate setting.
+Policies operate on successful writes, comparing content fingerprints. Reading a hit does not update the observations. The effective maximum still comes from `maxTTL`, including dynamic and per-write limits. Negative entries retain their shorter cap. Jitter shortens the fresh lifetime after policy calculation and does not alter the learned TTL. Redis and clustered LRU round the resulting duration down to whole milliseconds with a one-millisecond minimum. Stale retention remains a separate setting.
+
+## When the source can notify the cache
+
+If you know exactly when the requested version changes, invalidate the key before the next read. For a fixed age limit in whole milliseconds, set `initialTTL` and `maxTTL` to that limit in seconds and leave jitter off. For a cache that keeps only the most recently loaded value per key, this minimizes source reads while returning the current version within that age limit. The guarantee assumes sequential requests, successful loads, and no extra invalidations or evictions.
+
+Without a change signal, the cache can only learn about a new version on a source read. An unexpired value can already be outdated. Choose an age limit you can tolerate and use a learning policy to decide how often to check within that limit. The [formal guide](https://github.com/0xdoublesharp/adaptive-cache/blob/main/formal/README.md#what-is-optimal) gives the exact assumptions and proof.
 
 ## Default adaptive policy
 
-Omit `ttlPolicy` or select `{ type: 'adaptive' }` for multiplicative growth. Unchanged content grows according to `ttlScaling`, damped by the accumulated change count. Changed content resets to `initialTTL`. The [README](../README.md#default-adaptive-ttl-formula) gives the formula.
+Omit `ttlPolicy` or select `{ type: 'adaptive' }` for multiplicative growth. Unchanged content grows according to `ttlScaling`. An increase below one second keeps its fractional value, so a 250 ms TTL with scaling 2 grows to 500 ms, then one second. Larger increases are damped by the accumulated change count. Changed content resets to `initialTTL`. The [README](../README.md#default-adaptive-ttl-formula) gives the formula.
+
+## Periodic sources
+
+```typescript
+const reports = new AdaptiveCache({
+  initialTTL: 5,
+  maxTTL: 60,
+  ttlPolicy: { type: 'periodic' },
+})
+```
+
+Use this when a source publishes on a schedule and traffic samples each version several times. Start with an `initialTTL` shorter than a quarter of the expected interval. Set `maxTTL` to the longest fresh lifetime you can accept. The cache refreshes on demand. It starts no polling jobs.
+
+The first observed value starts at `initialTTL`. The cache estimates each change time halfway between the last observation of the old value and the first observation of the new one. Three detected changes give it two intervals to compare. If the new interval is within 50% of the previous estimate, it averages the two. Otherwise it starts over with the new interval. The latest change window must be shorter than half the previous estimate, and the estimated period must cover at least four initial TTLs.
+
+With a reliable estimate, the cache can skip early checks after a change and shorten the TTL near the next expected update. For example, a learned 60-second cycle allows a 15-second first step. With 10 seconds left to the predicted update, the next step is at most eight seconds before applying the TTL bounds.
+
+```text
+target = min(0.8 * secondsUntilPredictedChange, max(adaptiveTTL, periodSeconds / 4))
+```
+
+The target rounds to the nearest second, or millisecond for sub-second initial TTLs. It stays within the configured bounds and cannot round past the predicted update unless the initial TTL requires it. Early unchanged writes narrow the change window without repeatedly increasing the TTL. Growth resumes at the original expiry, including any shortening from jitter. A change at the same or an earlier timestamp discards the estimate. The ordinary adaptive formula applies during warmup, when timing is uncertain, and after a predicted update passes without a change.
+
+A correction immediately after publication can remain hidden for roughly a quarter of the estimated period, up to `maxTTL`. For a 15-minute cycle that first check could be 225 seconds away. Sparse requests can miss entire cycles. Sudden bursts can make a learned period misleading. Prefer the default policy for those sources and invalidate explicitly when you know a value changed.
 
 ## Additive increase, multiplicative decrease
 
@@ -66,7 +103,7 @@ changeRate = (1 - weight) * previousRate + weight * sampleRate
 suggestedTTL = -ln(1 - targetChangeProbability) / changeRate
 ```
 
-The first observation starts at `initialTTL` and seeds the rate to match that TTL. Settings that would make this seed zero or non-finite are rejected before writing, including when a per-write cap reduces the effective initial TTL. Later suggestions round up to seconds and stay within the TTL bounds. A zero estimated rate selects the maximum TTL. A timestamp that is equal to or earlier than the previous observation retains its rate, observation time, and observed fingerprint; it does not create a zero-duration rate sample.
+The first observation starts at `initialTTL` and seeds the rate to match that TTL. Settings that would make this seed zero or non-finite are rejected before writing, including when a per-write cap reduces the effective initial TTL. Later suggestions round up to seconds and stay within the TTL bounds. A zero estimated rate selects the maximum TTL. Equal or earlier timestamps preserve the timed observation. The next positive interval counts one changed sample if any intervening write changed the fingerprint, even when the value reverted.
 
 Redis uses its server clock and computes updates atomically in Lua. Clustered LRU uses the process clock. Callers do not provide observation timestamps.
 
@@ -81,10 +118,10 @@ EWMA uses neither `ttlScaling` nor the lifetime change count to choose TTLs. Cha
 
 ## State and backends
 
-For AIMD and EWMA, learning state expires with `metaTTL`, so it can survive payload expiry. Clearing a key, invalidating its namespace, losing metadata, or changing policy configuration resets learning. Omitting a parameter and specifying its default explicitly are equivalent. Keep policy settings consistent across instances that write the same keys.
+Learning state expires with `metaTTL`, so it can survive payload expiry. Choose a metadata lifetime longer than the expected interval between refreshes. Clearing a key, invalidating its namespace, or losing metadata resets learning. Switching policies or changing AIMD or EWMA parameters resets the policy state. The diagnostic change count survives policy switches. Keep policy settings consistent across writers.
 
-All three policies are supported by `redis`, `l1-redis`, and `clustered-lru`. In L1 Redis mode, Redis owns the policy state and authoritative TTL. Optimistic L1 writes retain a short initial lifetime until Redis reconciliation. An injected cache determines the policy used by an HTTP adapter.
+All four policies are supported by `redis`, `l1-redis`, and `clustered-lru`. In L1 Redis mode, Redis owns the policy state and authoritative TTL. Optimistic L1 writes retain a short initial lifetime until Redis reconciliation. An injected cache determines the policy used by an HTTP adapter.
 
-Custom backends must declare `supportsTtlPolicies: true` and implement the normalized `ttlPolicy` received in update inputs. The cache rejects AIMD/EWMA on backends without that capability, instead of silently falling back. The default adaptive policy does not require that capability flag.
+Custom backends must declare `supportsTtlPolicies: true` and implement the selected `ttlPolicy` received in update inputs. The cache rejects periodic, AIMD, and EWMA on backends without that capability. The default adaptive policy does not require that capability flag.
 
 Policies do not change loader locks, write fencing, HTTP eligibility, eviction policy, or resource ownership. See [loading, freshness, and cache policy](cache-features.md) for those behaviors.

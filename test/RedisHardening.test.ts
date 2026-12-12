@@ -293,7 +293,7 @@ describe('standalone LRU tag membership retention', () => {
       let dropped = false
       for (let index = 0; index < 100; index++) {
         await backend.update(input('r:member:' + index + ':'))
-        if (!(await cache.get('r:tag:red'))) {
+        if (!(await cache.get('r:__adaptive:tag-index:red'))) {
           dropped = true
           break
         }

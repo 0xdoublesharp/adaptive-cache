@@ -1,8 +1,4 @@
-import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import fc from 'fast-check'
 import Redis from 'ioredis'
 import { GenericContainer, type StartedTestContainer } from 'testcontainers'
@@ -12,9 +8,8 @@ import { ClusteredLruAdaptiveCacheBackend } from '../src/backends/ClusteredLruAd
 import { L1RedisAdaptiveCacheBackend } from '../src/backends/L1RedisAdaptiveCacheBackend'
 import { RedisAdaptiveCacheBackend } from '../src/backends/RedisAdaptiveCacheBackend'
 import { Logger } from '../src/lib/logger'
+import { checkTlaTrace } from './helpers/tlaTrace'
 
-const repoRoot = path.resolve(__dirname, '..')
-const tlaDir = path.join(repoRoot, 'formal', 'tla')
 const traceKeys = ['k1', 'k2'] as const
 const traceWriters = ['w1', 'w2'] as const
 const traceTags = ['t1', 't2'] as const
@@ -38,30 +33,6 @@ const traceOperation = fc.oneof(
   { weight: 2, arbitrary: fc.record({ kind: fc.constant('invalidate-tag'), tag: traceTag }) },
   { weight: 1, arbitrary: fc.constant({ kind: 'invalidate-namespace' } as const) },
 )
-
-const findJava = () => {
-  if (process.env.JAVA_HOME) {
-    const candidate = path.join(process.env.JAVA_HOME, 'bin', 'java')
-    if (fs.existsSync(candidate)) return candidate
-  }
-  for (const candidate of ['/opt/homebrew/opt/openjdk@21/bin/java', '/opt/homebrew/opt/openjdk/bin/java', 'java']) {
-    if (spawnSync(candidate, ['-version'], { stdio: 'ignore' }).status === 0) return candidate
-  }
-  return null
-}
-
-const findTlaJar = () => {
-  const candidates = [
-    process.env.TLA2TOOLS_JAR,
-    path.join(tlaDir, 'tla2tools.jar'),
-    '/Volumes/Scratch/adaptive-cache/tools/tla2tools.jar',
-    '/Volumes/Scratch/ensemble-contracts/tools/tla-1.7.4/tla2tools.jar',
-    '/Volumes/Scratch/SnowskyEcho/tools/tla/tla2tools.jar',
-    path.join(os.homedir(), '.tla', 'tla2tools.jar'),
-    '/usr/local/lib/tla2tools.jar',
-  ].filter(Boolean) as string[]
-  return candidates.find((candidate) => fs.existsSync(candidate)) ?? null
-}
 
 type TraceEvent =
   | { op: 'CaptureToken'; writer: string; key: string; tags: string[] }
@@ -116,15 +87,6 @@ const createTraceCaches = (client: Redis) => {
 }
 
 const validateTrace = (trace: TraceEvent[]) => {
-  const java = findJava()
-  const jar = findTlaJar()
-  if (!java || !jar) {
-    if (process.env.REQUIRE_TLA_TRACE === '1') {
-      throw new Error('REQUIRE_TLA_TRACE=1 was set, but Java or tla2tools.jar was not found.')
-    }
-    return
-  }
-
   // Allocation starts at 2. Count rejected commits too, as CommitWrite checks the bound.
   const maxId =
     2 +
@@ -132,14 +94,7 @@ const validateTrace = (trace: TraceEvent[]) => {
       ({ op }) => op === 'CommitWrite' || op === 'ClearKey' || op === 'InvalidateTag' || op === 'InvalidateNamespace',
     ).length
 
-  const workDir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'adaptive-cache-trace-'))
-  try {
-    fs.copyFileSync(path.join(tlaDir, 'AdaptiveCacheFencing.tla'), path.join(workDir, 'AdaptiveCacheFencing.tla'))
-    fs.copyFileSync(
-      path.join(tlaDir, 'AdaptiveCacheFencingTrace.tla'),
-      path.join(workDir, 'AdaptiveCacheFencingTrace.tla'),
-    )
-    const traceData = `---- MODULE TraceData ----
+  const traceData = `---- MODULE TraceData ----
 EXTENDS AdaptiveCacheFencing, Sequences
 CONSTANTS k1, k2, t1, t2, w1, w2, n1
 Trace == <<
@@ -147,7 +102,7 @@ Trace == <<
 >>
 ====
 `
-    const cfg = `SPECIFICATION TraceSpec
+  const cfg = `SPECIFICATION TraceSpec
 CONSTANTS
     Keys = {k1, k2}
     Tags = {t1, t2}
@@ -174,38 +129,7 @@ INVARIANTS
 PROPERTIES
     TraceComplete
 `
-    fs.writeFileSync(path.join(workDir, 'TraceData.tla'), traceData)
-    fs.writeFileSync(path.join(workDir, 'AdaptiveCacheFencingTrace.cfg'), cfg)
-    const metadir = path.join(workDir, 'meta')
-    fs.mkdirSync(metadir, { recursive: true })
-
-    const result = spawnSync(
-      java,
-      [
-        '-Xmx256m',
-        '-XX:+UseParallelGC',
-        `-Djava.io.tmpdir=${workDir}`,
-        // The local fingerprint set uses RMI. Skip a machine hostname lookup on startup.
-        '-Djava.rmi.server.hostname=127.0.0.1',
-        '-cp',
-        jar,
-        'tlc2.TLC',
-        '-workers',
-        '1',
-        '-deadlock',
-        '-metadir',
-        metadir,
-        '-config',
-        path.join(workDir, 'AdaptiveCacheFencingTrace.cfg'),
-        path.join(workDir, 'AdaptiveCacheFencingTrace.tla'),
-      ],
-      { cwd: workDir, encoding: 'utf8' },
-    )
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
-    expect(result.stdout).toContain('Model checking completed. No error has been found.')
-  } finally {
-    fs.rmSync(workDir, { recursive: true, force: true })
-  }
+  checkTlaTrace('AdaptiveCacheFencing', traceData, cfg)
 }
 
 describe('TLA+ runtime trace conformance against real Redis + L1', () => {

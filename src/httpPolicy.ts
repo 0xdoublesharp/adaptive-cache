@@ -34,7 +34,11 @@ export const snapshotHttpResponse = (response: HttpResponseLike) => {
 export const normalizeHttpBody = (body: unknown): any =>
   !Buffer.isBuffer(body) && ArrayBuffer.isView(body) ? Buffer.from(body.buffer, body.byteOffset, body.byteLength) : body
 
-const getTypedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get!
+const MAX_CACHEABLE_HTTP_BINARY_BYTES = 256 * 1024
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype)
+const getTypedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'length')!.get!
+const getTypedArrayBytes = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')!.get!
+const getDataViewBytes = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength')!.get!
 
 const isPlainHttpBody = (body: unknown, seen: Set<object>): boolean => {
   if (body === undefined) return seen.size === 0
@@ -45,16 +49,15 @@ const isPlainHttpBody = (body: unknown, seen: Set<object>): boolean => {
     // Only bare top-level byte transports have a replayable binary envelope.
     // Nested views use JSON conversion; copying can lose their redaction or
     // metadata, and JSON storage cannot retain their native type on a hit.
-    // Read the intrinsic length; subclasses can override the public accessor.
-    // DataView has no indexed elements, so any own numeric key is metadata.
-    const length = utilTypes.isDataView(body) ? 0 : getTypedArrayLength.call(body)
+    // Bound property inspection before enumerating one key per array element.
+    const dataView = utilTypes.isDataView(body)
+    const bytes = (dataView ? getDataViewBytes : getTypedArrayBytes).call(body)
     return (
       seen.size === 0 &&
+      bytes <= MAX_CACHEABLE_HTTP_BINARY_BYTES &&
       (!Buffer.isBuffer(body) || Object.getPrototypeOf(body) === Buffer.prototype) &&
-      // Check bounds too: large digit-only names can be ordinary metadata.
-      Reflect.ownKeys(body).every(
-        (name) => typeof name === 'string' && /^(0|[1-9]\d*)$/.test(name) && Number(name) < length,
-      )
+      // Typed arrays always own every indexed element. Extra keys are metadata.
+      Reflect.ownKeys(body).length === (dataView ? 0 : getTypedArrayLength.call(body))
     )
   }
   const array = Array.isArray(body)
@@ -179,6 +182,16 @@ const hasCallerOwnedIsolation = <Req extends HttpRequestLike>(
   return getDeclaredVaryHeaders(options.varyBy).includes(sensitiveHeader)
 }
 
+// Let the origin evaluate preconditions against its selected representation.
+const CONDITIONAL_REQUEST_HEADERS = [
+  'range',
+  'if-range',
+  'if-match',
+  'if-unmodified-since',
+  'if-none-match',
+  'if-modified-since',
+]
+
 export const isRequestCacheable = <Req extends HttpRequestLike>(
   req: Req,
   options: HttpPolicyOptions<Req>,
@@ -186,7 +199,7 @@ export const isRequestCacheable = <Req extends HttpRequestLike>(
 ) => {
   if (req.method && req.method.toUpperCase() !== 'GET') return false
   const header = (name: string) => getRequestHeader(req, name, rawHeaders)
-  if (['range', 'if-range', 'if-match', 'if-unmodified-since'].some((name) => header(name) !== undefined)) return false
+  if (CONDITIONAL_REQUEST_HEADERS.some((name) => header(name) !== undefined)) return false
   if (hasCacheControlDirective(header('cache-control'), ['no-store', 'no-cache'])) return false
 
   const authorization = header('authorization')
@@ -234,11 +247,12 @@ export const isResponseCacheable = <Req extends HttpRequestLike>(
   req: Req,
   response: HttpResponseLike,
   options: HttpPolicyOptions<Req>,
+  policyResponse = response,
 ) => {
   const negative = response.statusCode === 404 && boundedNegativeTTL(options.negativeTTL, Number.MAX_SAFE_INTEGER)
   if (response.statusCode === 206) return false
   if (!((response.statusCode >= 200 && response.statusCode < 300) || negative)) return false
-  return hasCacheableResponseHeaders(response, options.varyBy) && options.shouldCache?.(req, response) !== false
+  return hasCacheableResponseHeaders(response, options.varyBy) && options.shouldCache?.(req, policyResponse) !== false
 }
 
 export const hasCacheableResponseHeaders = (response: HttpResponseLike, varyBy: unknown) => {

@@ -1,5 +1,5 @@
 import { normalizeTtlPolicy } from '../ttlPolicy'
-import Redis from 'ioredis'
+import RedisClient, { type Redis } from 'ioredis'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,6 +10,7 @@ import {
   AdaptiveCacheBackendFetchInput,
   AdaptiveCacheBackendUpdateInput,
   AdaptiveCacheFetchResult,
+  AdaptiveCacheFetchTuple,
   AdaptiveCacheMetadata,
   AdaptiveCacheUpdateResult,
 } from '../types'
@@ -21,6 +22,12 @@ interface RedisFeatureCommands {
 }
 
 const registeredScripts = new WeakMap<Redis, Map<string, string>>()
+const FETCH_PIPELINE_LIMIT = 100
+const DEFAULT_POLICY_JSON = JSON.stringify(normalizeTtlPolicy())
+
+type FetchPipeline = ReturnType<Redis['pipeline']> & {
+  adaptiveCacheFetch(dataKey: string, allowStale: string): FetchPipeline
+}
 
 const assertUserKeys = (prefix: string, ...keys: string[]) => {
   const reserved = prefix + '__adaptive:'
@@ -87,8 +94,8 @@ export class RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
     const redisParams = shouldUseTls(redisURL) ? { tls: { rejectUnauthorized: shouldRejectUnauthorizedTls() } } : {}
 
     const client = redisURL
-      ? new Redis(redisURL, redisParams)
-      : new Redis({
+      ? new RedisClient(redisURL, redisParams)
+      : new RedisClient({
           host: process.env.REDIS_HOST || 'localhost',
           port: process.env.REDIS_PORT ? parseInt(process.env.REDIS_PORT) : 6379,
         })
@@ -129,8 +136,63 @@ export class RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
   public async fetch(input: AdaptiveCacheBackendFetchInput): Promise<RevisionedFetchResult | null> {
     assertUserKeys(input.redisPrefix, input.key, input.dataKey, input.metaKey)
     const fetchedAt = Date.now()
+    const reply = await this.client.adaptiveCacheFetch(input.dataKey, input.allowStale ? '1' : '0')
+    return this.formatFetch(input, reply, fetchedAt)
+  }
+
+  public async fetchMany(
+    inputs: AdaptiveCacheBackendFetchInput[],
+    onError?: (index: number, error: unknown) => void,
+  ): Promise<Array<RevisionedFetchResult | null>> {
+    for (const input of inputs) assertUserKeys(input.redisPrefix, input.key, input.dataKey, input.metaKey)
+    const batches = []
+    for (let offset = 0; offset < inputs.length; offset += FETCH_PIPELINE_LIMIT) {
+      batches.push(this.fetchBatch(inputs.slice(offset, offset + FETCH_PIPELINE_LIMIT)))
+    }
+    const results: Array<RevisionedFetchResult | null> = []
+    const failed = (error: unknown) => {
+      if (!onError) throw error
+      onError(results.length, error)
+      results.push(null)
+    }
+    for (const batch of await Promise.allSettled(batches)) {
+      if (batch.status === 'rejected') {
+        const end = Math.min(results.length + FETCH_PIPELINE_LIMIT, inputs.length)
+        while (results.length < end) failed(batch.reason)
+        continue
+      }
+      for (const result of batch.value) {
+        if (result.status === 'rejected') failed(result.reason)
+        else results.push(result.value)
+      }
+    }
+    return results
+  }
+
+  private async fetchBatch(batch: AdaptiveCacheBackendFetchInput[]) {
+    const pipeline = typeof this.client.pipeline === 'function' ? (this.client.pipeline() as FetchPipeline) : undefined
+    let reads: Array<Promise<RevisionedFetchResult | null>>
+    if (typeof pipeline?.adaptiveCacheFetch === 'function') {
+      for (const input of batch) pipeline.adaptiveCacheFetch(input.dataKey, input.allowStale ? '1' : '0')
+      const fetchedAt = Date.now()
+      const replies = (await pipeline.exec()) as Array<[Error | null, AdaptiveCacheFetchTuple]> | null
+      if (!Array.isArray(replies) || replies.length !== batch.length)
+        throw new Error('Redis fetch pipeline returned an unexpected reply count')
+      reads = replies.map(async ([error, reply], index) => {
+        if (error) throw error
+        return this.formatFetch(batch[index], reply, fetchedAt)
+      })
+    } else reads = batch.map((input) => this.fetch(input))
+    return Promise.allSettled(reads)
+  }
+
+  private async formatFetch(
+    input: AdaptiveCacheBackendFetchInput,
+    reply: AdaptiveCacheFetchTuple,
+    fetchedAt: number,
+  ): Promise<RevisionedFetchResult | null> {
     const [cachedData, remainingTTL, dataTTL, lastChanged, changeCount, hash, stale, staleAge, revision, remainingMs] =
-      await this.client.adaptiveCacheFetch(input.dataKey, input.allowStale ? '1' : '0')
+      reply
 
     if (cachedData === null || cachedData === false || typeof cachedData === 'undefined') {
       return null
@@ -138,7 +200,9 @@ export class RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
 
     let metadata = metadataFromTuple(dataTTL, lastChanged, changeCount, hash)
 
-    if (input.includeDebugHeaders && !metadata) {
+    // Current Lua replies already include an atomic metadata snapshot, even
+    // when every field is absent. Only short legacy tuples need another read.
+    if (input.includeDebugHeaders && !metadata && reply.length < 6) {
       const metaData = await this.client.hgetall(input.metaKey)
       if (Object.keys(metaData).length > 0) {
         metadata = {
@@ -198,7 +262,7 @@ export class RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
       input.lockKey || '',
       input.lockValue || '',
       randomUUID(),
-      JSON.stringify(normalizeTtlPolicy(input.ttlPolicy)),
+      input.ttlPolicy ? JSON.stringify(normalizeTtlPolicy(input.ttlPolicy)) : DEFAULT_POLICY_JSON,
     )
 
     const [status, ttl, ...metadata] = result
@@ -209,6 +273,20 @@ export class RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
   }
 
   public async captureWriteToken(redisPrefix: string) {
+    // Initializing controls in separate round trips could capture the token
+    // created by an invalidation dispatched after this write had already begun.
+    const commands = this.client as unknown as RedisFeatureCommands
+    if (registeredScripts.has(this.client) && typeof commands.adaptiveCacheInvalidate === 'function') {
+      const controls = await commands.adaptiveCacheInvalidate(
+        '__adaptive:legacy-barrier',
+        'capture',
+        redisPrefix,
+        randomUUID(),
+      )
+      if (controls.length !== 3 || !controls.every(Boolean)) throw new Error('Redis cannot retain invalidation barriers')
+      return controls.join(':')
+    }
+    // Minimal clients without defineCommand supply their own command implementations.
     const keys = ['__adaptive:legacy-barrier', redisPrefix + '__adaptive:barrier', redisPrefix + '__adaptive:namespace']
     for (let attempt = 0; attempt < 3; attempt++) {
       const values = await this.client.mget(...keys)
@@ -334,7 +412,7 @@ export class RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
     force: boolean,
     lockExpirationSeconds: number,
     lockValue: string,
-  ) {
+  ): ReturnType<AdaptiveCacheBackend['shouldRefresh']> {
     const lockKey = lastUpdateKey + '-lock'
     const lockExpiration = Math.ceil(lockExpirationSeconds * 1000)
     if (!Number.isSafeInteger(lockExpiration) || lockExpiration <= 0)
@@ -349,7 +427,7 @@ export class RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
       lockValue,
       force ? 1 : 0,
     )
-    if (result[0] === 'EXISTS') result[1] = Number(result[1])
+    if (result[0] === 'EXISTS') return ['EXISTS', Number(result[1])]
     return result
   }
 

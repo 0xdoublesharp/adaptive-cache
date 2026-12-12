@@ -20,8 +20,8 @@ else
   if state[1] and state[2] ~= redis.call('GET', state[1] .. '__adaptive:namespace') then return {false, 0} end
   freshUntil = tonumber(state[3])
 end
-local ttl = redis.call('TTL', dataKey)
-local remainingMs = math.max(0, redis.call('PTTL', dataKey))
+local ttl
+local remainingMs
 local stale = false
 local staleAge = 0
 if freshUntil then
@@ -34,6 +34,9 @@ if freshUntil then
   ttl = math.max(0, math.floor(remaining / 1000))
   remainingMs = math.max(0, remaining)
   staleAge = math.max(0, -remaining)
+else
+  ttl = redis.call('TTL', dataKey)
+  remainingMs = math.max(0, redis.call('PTTL', dataKey))
 end
 local meta = redis.call('HMGET', metaKey, 'dataTTL', 'lastChanged', 'changeCount', 'hash')
 return {data, ttl, meta[1] or false, meta[2] or false, meta[3] or false, meta[4] or false, stale and 1 or 0, staleAge, revision, remainingMs}

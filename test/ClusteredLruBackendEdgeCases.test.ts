@@ -108,6 +108,18 @@ describe('ClusteredLruAdaptiveCacheBackend edge cases', () => {
     expect(await backend.releaseLock('lru-last-update', 101, 'wrong-lock')).toEqual(['LOCK_MISMATCH', 'lock-d'])
   })
 
+  it('allows the first refresh even when current time is below the threshold', async () => {
+    const backend = new ClusteredLruAdaptiveCacheBackend({ namespace: namespace('first-refresh') }, logger())
+    try {
+      const key = 'lru-initial-refresh'
+      expect(await backend.shouldRefresh(key, 10, 0, false, 1, 'first')).toEqual(['UPDATE', 'first'])
+      expect(await backend.releaseLock(key, 0, 'first')).toEqual(['UPDATED'])
+      expect(await backend.shouldRefresh(key, 10, 2, false, 1, 'second')).toEqual(['EXISTS', 8])
+    } finally {
+      await backend.quit()
+    }
+  })
+
   it.each([false, true])('fails boundedly when force=%s cannot retain an oversized refresh lock', async (force) => {
     const backend = new ClusteredLruAdaptiveCacheBackend(
       { namespace: namespace('oversized-lock'), maxSizeBytes: 1024, maxEntrySizeBytes: 128 },
@@ -288,7 +300,7 @@ describe('ClusteredLruAdaptiveCacheBackend edge cases', () => {
     expect(await backend.fetch({ ...makeInput('conservative'), includeDebugHeaders: true })).toBeNull()
     expect(await backend.fetch({ ...makeInput('reconciled'), includeDebugHeaders: true })).toBeNull()
     const primary = await (backend as any).getCache()
-    expect(await primary.get('adaptive:tag:red', { bypassL1: true })).toBeUndefined()
+    expect(await primary.get('adaptive:__adaptive:tag-index:red', { bypassL1: true })).toBeUndefined()
     await backend.quit()
   })
 

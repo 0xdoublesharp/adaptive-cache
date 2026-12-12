@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { setImmediate } from 'node:timers/promises'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { AdaptiveCache } from '../src/AdaptiveCache'
 import { ClusteredLruAdaptiveCacheBackend } from '../src/backends/ClusteredLruAdaptiveCacheBackend'
 import { Logger } from '../src/lib/logger'
@@ -9,8 +9,19 @@ import { gate, registerCoreCacheFixture } from './helpers/coreCache'
 const { create } = registerCoreCacheFixture()
 const backend = () => new ClusteredLruAdaptiveCacheBackend({ namespace: crypto.randomUUID() }, new Logger('silent'))
 
+// Advance the deadline only after the source starts. Cold peer initialization
+// can otherwise consume a short deadline before the source signals its gate.
+const controlDeadline = () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  onTestFinished(() => {
+    vi.useRealTimers()
+  })
+  return 60_000
+}
+
 describe('loader execution deadlines and cancellation', () => {
   it('bounds a non-cooperative loader and never stores its late result', async () => {
+    const loadTimeoutMs = controlDeadline()
     const cache = create()
     const started = gate(),
       release = gate()
@@ -23,10 +34,12 @@ describe('loader execution deadlines and cancellation', () => {
         await release.promise
         return 'late'
       },
-      { loadTimeoutMs: 50 },
+      { loadTimeoutMs },
     )
     const outcome = loading.catch((error: Error) => error)
     await started.promise
+    expect(signal.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(loadTimeoutMs)
     expect(await outcome).toMatchObject({ name: 'TimeoutError' })
     expect(signal.aborted).toBe(true)
     release.resolve()
@@ -47,6 +60,7 @@ describe('loader execution deadlines and cancellation', () => {
   })
 
   it.each(['abort', 'timeout'] as const)('keeps useful coalesced work after one caller %s', async (kind) => {
+    const loadTimeoutMs = controlDeadline()
     const cache = create()
     const started = gate(),
       release = gate()
@@ -60,13 +74,14 @@ describe('loader execution deadlines and cancellation', () => {
     })
     const first = cache.getOrSet('shared', loader, {
       signal: controller.signal,
-      loadTimeoutMs: kind === 'timeout' ? 15 : 1000,
+      loadTimeoutMs,
     })
     const firstOutcome = first.catch((error: Error) => error)
     await started.promise
-    const second = cache.getOrSet('shared', loader, { loadTimeoutMs: 1000 })
+    const second = cache.getOrSet('shared', loader, { loadTimeoutMs: loadTimeoutMs * 2 })
     await setImmediate()
     if (kind === 'abort') controller.abort()
+    else await vi.advanceTimersByTimeAsync(loadTimeoutMs)
     expect(await firstOutcome).toMatchObject({ name: kind === 'abort' ? 'AbortError' : 'TimeoutError' })
     expect(workSignal.aborted).toBe(false)
     release.resolve()
@@ -235,8 +250,9 @@ describe('cancellation across cache stages', () => {
   })
 
   it('bounds background stale refreshes that ignore cancellation', async () => {
+    const loadTimeoutMs = controlDeadline()
     const store = backend(),
-      cache = create({ backend: store, staleWhileRevalidate: 10, loadTimeoutMs: 15 })
+      cache = create({ backend: store, staleWhileRevalidate: 10, loadTimeoutMs })
     await cache.set('swr', 'old')
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3000)
     const started = gate()
@@ -249,6 +265,8 @@ describe('cancellation across cache stages', () => {
       }),
     ).toBe('old')
     await started.promise
+    expect(signal.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(loadTimeoutMs)
     await cache.flush()
     expect(signal.aborted).toBe(true)
     expect((await cache.get('swr', { allowStale: true }))?.data).toBe('old')

@@ -1,13 +1,8 @@
 # Wait seven days after publication before resolving dependency releases.
 minimumReleaseAge: 10080
-# Explicitly approved release-age exception for the newly published clustered LRU.
+# The newly published clustered LRU peer is the only release-age exception.
 minimumReleaseAgeExclude:
-  - '@0xdoublesharp/lru-cache-clustered@2.1.5'
-# Keep development-tool security fixes scoped until upstream ranges catch up.
+  - '@0xdoublesharp/lru-cache-clustered@2.1.6'
+# archiver-utils still requires glob 10.
 overrides:
-  'vitest>vite': 8.3.8
-  'tsup>esbuild': 0.28.2
   'archiver-utils>glob': 14.0.6
-  '@typescript-eslint/typescript-estree>minimatch': 11.0.9
-  'eslint>minimatch': 11.0.9
-  '@eslint/config-array>minimatch': 11.0.9

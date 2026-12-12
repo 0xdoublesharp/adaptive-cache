@@ -31,14 +31,21 @@ interface LoaderCache {
   emit(event: Omit<AdaptiveCacheEvent, 'timestamp'> & { timestamp?: number }): void
 }
 
-type LoadResult<T> = { data: T; backgroundFallback?: boolean }
+type LoadResult<T> = { data: T; reused?: 'stale' | 'fresh' }
 class SourceError {
   constructor(readonly reason: unknown) {}
 }
 
+interface LoadLease {
+  retired?: boolean
+  release?: () => Promise<void>
+}
+
 interface SharedLoad {
+  lease: LoadLease
   promise: Promise<LoadResult<any>>
   controller: AbortController
+  tags: string[]
   callers: Map<AbortSignal, () => void>
   checkDeadline: () => void
 }
@@ -74,6 +81,29 @@ export class CacheLoader {
 
   constructor(private readonly cache: LoaderCache) {}
 
+  // Existing callers can still finish. Later requests must not join a source
+  // whose write was fenced out by an invalidation on this instance.
+  public async forget(key: string): Promise<void> {
+    const load = this.loads.get(key)
+    if (!load) return
+    this.loads.delete(key)
+    load.lease.retired = true
+    await load.lease.release?.()
+  }
+
+  public async forgetTags(tags: string[]): Promise<void> {
+    const invalidated = new Set(tags)
+    const releases = []
+    for (const [key, load] of this.loads) {
+      if (load.tags.some((tag) => invalidated.has(tag))) releases.push(this.forget(key))
+    }
+    await Promise.all(releases)
+  }
+
+  public async forgetAll(): Promise<void> {
+    await Promise.all(Array.from(this.loads.keys(), (key) => this.forget(key)))
+  }
+
   public abort(reason: unknown): void {
     for (const caller of this.callers) caller.abort(reason)
     for (const load of this.loads.values()) load.controller.abort(reason)
@@ -82,7 +112,7 @@ export class CacheLoader {
   public async getOrSet<T>(
     key: string,
     loader: (context: AdaptiveCacheLoaderContext) => Promise<T>,
-    options: AdaptiveCacheLoadOptions<T> & { loadTimeoutMs: number },
+    options: AdaptiveCacheLoadOptions<T> & { loadTimeoutMs: number; tags: string[] },
     deadline: number,
   ): Promise<T> {
     const controller = new AbortController()
@@ -127,21 +157,25 @@ export class CacheLoader {
           const shared = new AbortController()
           const callers = new Map<AbortSignal, () => void>([[signal, expire]])
           const checkDeadline = () => {
-            let active = false
             let reason: unknown
             for (const [caller, expire] of callers) {
               expire()
-              if (caller.aborted) reason = caller.reason
-              else active = true
+              // Each caller also enforces its own deadline. One live waiter
+              // suffices, even when thousands of callers join in one turn.
+              if (!caller.aborted) return
+              reason = caller.reason
             }
-            if (!active) shared.abort(reason)
+            shared.abort(reason)
           }
+          const lease: LoadLease = {}
           loading = {
+            lease,
             controller: shared,
+            tags: options.tags,
             callers,
             checkDeadline,
             promise: this.cache.track(() =>
-              this.load(key, loader, options, force, shared.signal, checkDeadline, backgroundHit),
+              this.load(key, loader, options, force, shared.signal, checkDeadline, lease, backgroundHit),
             ),
           }
           const owned = loading
@@ -177,8 +211,8 @@ export class CacheLoader {
         for (;;) {
           const result = await join(getLoad())
           checkCaller()
-          // A foreground joiner must not inherit another caller's stale eligibility.
-          if (!result.backgroundFallback) return result.data
+          // A forced caller can share a source call, but never a cache re-read.
+          if (!result.reused || (!force && result.reused === 'fresh')) return result.data
         }
       } catch (error) {
         checkCaller()
@@ -214,6 +248,7 @@ export class CacheLoader {
     force: boolean,
     signal: AbortSignal,
     checkDeadline: () => void,
+    lease: LoadLease,
     backgroundHit?: AdaptiveCacheHit<T>,
   ): Promise<LoadResult<T>> {
     const started = performance.now()
@@ -223,10 +258,11 @@ export class CacheLoader {
     const lockWait = new AbortController()
     const acquiring = AbortSignal.any([signal, lockWait.signal])
     const timeOutLock = () => lockWait.abort(new Error(`Timed out waiting for cache loader lock for ${key}`))
-    const timer = setTimeout(timeOutLock, Math.ceil(waitLimit))
+    // Zero allows one acquisition attempt within the caller's overall deadline.
+    const timer = waitLimit === 0 ? undefined : setTimeout(timeOutLock, Math.ceil(waitLimit))
     const checkLockDeadline = () => {
       checkDeadline()
-      if (performance.now() >= lockDeadline) timeOutLock()
+      if (waitLimit > 0 && performance.now() >= lockDeadline) timeOutLock()
     }
     const beforeUpdate = () => {
       checkDeadline()
@@ -257,28 +293,39 @@ export class CacheLoader {
             // A detached acquisition can still grant a lease. Register its release
             // before the acquisition leaves the set of pending operations.
             this.cache.track(async () => {
-              checkDeadline()
+              checkLockDeadline()
               acquiring.throwIfAborted()
               const result = await this.cache.acquireRefreshLock(lockKey, 0, false)
               if (result[0] === 'UPDATE') {
                 checkLockDeadline()
                 if (acquiring.aborted) void release(result[1])
-                else lock = result[1]
+                else {
+                  lock = result[1]
+                  // Invalidation and normal completion can race to release the
+                  // same lease. Only the owner may release it, and only once.
+                  let releasing: Promise<void> | undefined
+                  lease.release = () => (releasing ??= release(result[1]))
+                  if (lease.retired) void lease.release()
+                }
               }
               return result
             }),
           acquiring,
-          checkDeadline,
+          checkLockDeadline,
         )
         if (result[0] === 'UPDATE') break
         if (!contended) {
           this.cache.emit({ type: 'lock-contention', key })
           contended = true
         }
-        if (backgroundHit) return { data: backgroundHit.data, backgroundFallback: true }
+        if (backgroundHit) return { data: backgroundHit.data, reused: 'stale' }
         if (!force) {
           const shared = await waitFor(() => this.cache.read<T>(key), acquiring, checkLockDeadline)
-          if (shared) return { data: shared.data }
+          if (shared) return { data: shared.data, reused: 'fresh' }
+        }
+        if (waitLimit === 0) {
+          timeOutLock()
+          acquiring.throwIfAborted()
         }
         await waitFor(
           () => new Promise((resolve) => setTimeout(resolve, Math.min(25, lockDeadline - performance.now()))),
@@ -289,7 +336,7 @@ export class CacheLoader {
       clearTimeout(timer)
       if (!force) {
         const shared = await waitFor(() => this.cache.read<T>(key), signal, checkDeadline)
-        if (shared) return { data: shared.data }
+        if (shared) return { data: shared.data, reused: 'fresh' }
       }
       const writeToken =
         options.writeToken ??
@@ -308,7 +355,7 @@ export class CacheLoader {
       )
       const negative = (options.isNegative ?? isMissing)(data)
       const negativeTTL = options.negativeTTL ?? this.cache.options.negativeTTL ?? 0
-      if ((!negative || negativeTTL > 0) && (options.shouldStore?.(data) ?? true)) {
+      if (!lease.retired && (!negative || negativeTTL > 0) && (options.shouldStore?.(data) ?? true)) {
         const maxTTL = this.cache.resolveMaxTTL(data, options)
         await waitFor(
           () =>
@@ -341,10 +388,10 @@ export class CacheLoader {
       throw error
     } finally {
       clearTimeout(timer)
-      if (lock !== undefined) {
+      if (lease.release) {
         // Start cleanup even after cancellation. Do not let an unresponsive backend
         // hold the shared loader promise or overwrite its original source error.
-        const releasing = release(lock)
+        const releasing = lease.release()
         try {
           await waitFor(() => releasing, signal, checkDeadline)
         } catch {

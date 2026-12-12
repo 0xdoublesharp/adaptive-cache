@@ -28,7 +28,7 @@ coverage.json
 
 docker-compose.yml
 tsup.config.ts
-vitest.config.ts
+vitest.config.mts
 
 # IDE
 .vscode/

@@ -393,8 +393,8 @@ describe('Clustered LRU feature guarantees', () => {
       await backend.update(input())
       await backend.clear('a:k:', 'a:k:data', 'a:k:meta', 'a:')
       expect(await backend.fetch(fetchInput(input('a:other:')))).not.toBeNull()
-      expect(Object.keys(await primary.get('a:tag:red'))).toEqual(['a:other:'])
-      await primary.delete('a:tag:red')
+      expect(Object.keys(await primary.get('a:__adaptive:tag-index:red'))).toEqual(['a:other:'])
+      await primary.delete('a:__adaptive:tag-index:red')
       await backend.clear('a:other:', 'a:other:data', 'a:other:meta', 'a:')
       expect(await backend.fetch(fetchInput(input('a:other:')))).toBeNull()
     } finally {

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
+const ts = require('typescript')
 const packageName = '@0xdoublesharp/adaptive-cache'
 const target = process.argv[2] || 'core'
 const frameworks = {
@@ -66,7 +67,13 @@ const cache = new AdaptiveCache({ backend, keyPrefix: 'packed:', logLevel: 'sile
 
 const coreTypes = `
 import { AdaptiveCache, type AdaptiveCacheBackend, type AdaptiveCacheLoaderContext, type AdaptiveCacheCloseOptions, type AdaptiveCacheLoadOptions } from '${packageName}'
+import type { Redis } from 'ioredis'
 const cache = new AdaptiveCache({ loadTimeoutMs: 30000, closeTimeoutMs: 5000 })
+const client: Redis = cache.client
+void client
+// @ts-expect-error The exported declaration must retain the Redis client type.
+const notAClient: number = cache.client
+void notAClient
 const options: AdaptiveCacheLoadOptions<{ id: number }> = { signal: new AbortController().signal, loadTimeoutMs: 1000 }
 const result: Promise<{ id: number }> = cache.getOrSet('typed', async ({ signal }: AdaptiveCacheLoaderContext) => {
   signal.throwIfAborted()
@@ -253,6 +260,17 @@ try {
     for (const extension of ['mts', 'cts']) {
       const fixture = path.join(directory, `consumer.${extension}`)
       writeFileSync(fixture, coreTypes + (name === 'core' ? '' : frameworkTypes(name)))
+      const esm = extension === 'mts'
+      const { resolvedModule } = ts.resolveModuleName(
+        packageName,
+        fixture,
+        { moduleResolution: ts.ModuleResolutionKind.NodeNext },
+        ts.sys,
+        undefined,
+        undefined,
+        esm ? ts.ModuleKind.ESNext : ts.ModuleKind.CommonJS,
+      )
+      assert.equal(path.basename(resolvedModule.resolvedFileName), esm ? 'index.d.mts' : 'index.d.ts')
       run(
         process.execPath,
         [

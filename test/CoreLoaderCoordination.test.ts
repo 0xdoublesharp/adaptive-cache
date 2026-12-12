@@ -28,6 +28,30 @@ describe('real Redis loader coordination', () => {
     return cache
   }
 
+  it('reports a failed Redis command without losing sibling hits and misses', async () => {
+    const prefix = `batch:${crypto.randomUUID()}:`
+    const cache = connected({ keyPrefix: prefix })
+    const good = prefix + 'good'
+    const wrongType = prefix + 'wrong'
+    await cache.set(good, 'stored')
+    await client.sadd(wrongType + 'data', 'member')
+    await expect(cache.getMany([good, wrongType, prefix + 'missing', good])).rejects.toThrow('WRONGTYPE')
+    await cache.flush()
+    expect(cache.getStats().counters).toMatchObject({ hit: 2, miss: 1, error: 1 })
+  })
+
+  it('fences every batch write against a same-turn Redis clear', async () => {
+    const key = `coord:${crypto.randomUUID()}:`
+    const cache = connected({ keyPrefix: key })
+    await cache.captureWriteToken()
+    const writes = cache.setMany([
+      { key, data: 'first' },
+      { key, data: 'last' },
+    ])
+    await Promise.all([writes, cache.clear(key)])
+    expect(await cache.get(key)).toBeNull()
+  })
+
   it('shares a loader across independent instances and releases its lock after publication', async () => {
     const first = connected(),
       second = connected()

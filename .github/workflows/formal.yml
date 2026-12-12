@@ -51,7 +51,7 @@ jobs:
           TLA2TOOLS_JAR: ${{ runner.temp }}/tla/tla2tools.jar
         run: node scripts/verify-tla.mjs
 
-      - name: Run Redis + L1 runtime trace conformance
+      - name: Check Redis, L1 and clustered LRU runtime traces
         env:
           TLA2TOOLS_JAR: ${{ runner.temp }}/tla/tla2tools.jar
           REQUIRE_TLA_TRACE: '1'

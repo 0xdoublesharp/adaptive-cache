@@ -1,4 +1,4 @@
-import { fetchLruMany, lruFetchResult } from './lruRead'
+import { addLruControlKeys, fetchLruMany, lruFetchResult, validateLruControls } from './lruRead'
 import {
   type LruEnvelope,
   METADATA_SIZE_OVERHEAD_BYTES,
@@ -70,17 +70,26 @@ const sortOptions = (_key: string, value: unknown) =>
   value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).sort()) : value
 
 // Expiry belongs to each member; refreshing one member never renews another.
-const liveTagMembers = async (cache: ClusteredCache, key: string) => {
-  const value = (await cache.get(key, { bypassL1: true })) as string[] | Record<string, number> | undefined
-  const legacyExpiresAt = Array.isArray(value) ? Date.now() + Math.max(0, await cache.getRemainingTTL(key)) : 0
+const liveTagMembers = async (cache: ClusteredCache, key: string, indexes?: Map<string, unknown>) => {
+  const value = (indexes ? indexes.get(key) : await cache.get(key, { bypassL1: true })) as
+    string[] | Record<string, number> | undefined
+  if (!value || typeof value !== 'object') return {}
+  if (Array.isArray(value)) {
+    if (!value.every((member) => typeof member === 'string')) return {}
+    const remaining = await cache.getRemainingTTL(key)
+    if (remaining <= 0) return {}
+    const expiresAt = Date.now() + remaining
+    return Object.fromEntries(value.map((member) => [member, expiresAt]))
+  }
+  const members = Object.entries(value)
+  // Legacy tag keys share a namespace with user data and metadata.
+  if (!members.every(([, expiresAt]) => Number.isFinite(expiresAt))) return {}
   const now = Date.now()
-  const members = Array.isArray(value)
-    ? value.map((member) => [member, legacyExpiresAt] as const)
-    : Object.entries(value || {})
   return Object.fromEntries(members.filter(([, expiresAt]) => expiresAt > now))
 }
 
 const mutationQueues = new Map<string, Promise<unknown>>()
+const barrierQueues = new Map<string, Promise<unknown>>()
 
 const requireOptional = createRequire(__filename)
 
@@ -96,6 +105,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
   private cachePromise?: Promise<ClusteredCache>
   private cache?: ClusteredCache
   private sharedLocalCache?: SharedLocalCache
+  private pendingCapture?: { prefix: string; promise: Promise<string> }
   private lockHandlerReady?: Promise<unknown>
   private closed = false
   private listeners = new Set<(event: AdaptiveCacheEvent) => void>()
@@ -123,14 +133,18 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
       }
   }
 
-  private serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const namespace = this.options.namespace || 'adaptive-cache'
-    const previous = mutationQueues.get(namespace) || Promise.resolve()
+  private get namespace() {
+    return this.options.namespace || 'adaptive-cache'
+  }
+
+  private serialize<T>(operation: () => Promise<T>, queues = mutationQueues): Promise<T> {
+    const namespace = this.namespace
+    const previous = queues.get(namespace) || Promise.resolve()
     const current = previous.catch(() => undefined).then(operation)
-    mutationQueues.set(namespace, current)
+    queues.set(namespace, current)
     void current
       .finally(() => {
-        if (mutationQueues.get(namespace) === current) mutationQueues.delete(namespace)
+        if (queues.get(namespace) === current) queues.delete(namespace)
       })
       .catch(() => undefined)
     return current
@@ -160,12 +174,25 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
     if (!stored || retained !== value) throw new Error('Clustered LRU cannot retain invalidation state')
   }
 
-  public async captureWriteToken(redisPrefix: string) {
-    return (
-      (await this.generation('__adaptive:legacy-barrier')) +
-      ':' +
-      (await this.generation(redisPrefix + '__adaptive:barrier'))
-    )
+  public captureWriteToken(redisPrefix: string) {
+    // Keep initialization ahead of later invalidations. Consecutive captures
+    // in the same batch can use one primary snapshot until an invalidation queues.
+    const pending = this.pendingCapture
+    if (pending?.prefix === redisPrefix && barrierQueues.get(this.namespace) === pending.promise) return pending.promise
+    const promise = this.serialize(() => this.readWriteToken(redisPrefix), barrierQueues)
+    this.pendingCapture = { prefix: redisPrefix, promise }
+    globalThis.queueMicrotask(() => {
+      this.pendingCapture = undefined
+    })
+    return promise
+  }
+
+  private async readWriteToken(redisPrefix: string) {
+    const cache = await this.getCache()
+    const keys = ['__adaptive:legacy-barrier', redisPrefix + '__adaptive:barrier']
+    const controls = await cache.mGet(keys, { bypassL1: true })
+    const values = await Promise.all(keys.map((key) => controls.get(key) || this.generation(key)))
+    return values.join(':')
   }
 
   private async advanceBarrier(redisPrefix?: string) {
@@ -173,13 +200,24 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
     await this.setGeneration(key)
   }
 
-  public async invalidateNamespace(redisPrefix: string) {
-    return this.serialize(async () => {
-      const key = redisPrefix + '__adaptive:namespace'
-      this.assertGenerationFits(key)
+  private invalidate<T>(redisPrefix: string | undefined, cleanup: () => Promise<T>) {
+    // Order barrier changes against all earlier mutations and token captures.
+    // Subsequent captures only need the new barrier, not the full cleanup.
+    const previous = mutationQueues.get(this.namespace)
+    const barrier = this.serialize(async () => {
+      await Promise.allSettled([previous])
       await this.advanceBarrier(redisPrefix)
-      await this.setGeneration(key)
+    }, barrierQueues)
+    return this.serialize(async () => {
+      await barrier
+      return cleanup()
     })
+  }
+
+  public async invalidateNamespace(redisPrefix: string) {
+    const key = redisPrefix + '__adaptive:namespace'
+    this.assertGenerationFits(key)
+    return this.invalidate(redisPrefix, () => this.setGeneration(key))
   }
 
   constructor(options: AdaptiveCacheLruOptions | undefined, logger: Logger) {
@@ -200,13 +238,11 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
     const cache = await this.getCache()
     const envelope = (await cache.get(input.dataKey)) as LruEnvelope | undefined
     if (!envelope || envelope.expiresAt <= Date.now()) return null
-    if (
-      envelope.namespaceGeneration &&
-      envelope.namespaceGeneration !== (await cache.get(input.redisPrefix + '__adaptive:namespace', { bypassL1: true }))
-    )
-      return null
-    for (const [key, epoch] of Object.entries(envelope.epochs || {})) {
-      if (epoch !== (await cache.get(key, { bypassL1: true }))) return null
+    const controls = new Set<string>()
+    addLruControlKeys(controls, envelope, input)
+    if (controls.size) {
+      const epochs = await cache.mGet([...controls], { bypassL1: true })
+      if (!validateLruControls(envelope, input, epochs)) return null
     }
     return lruFetchResult(envelope, input)
   }
@@ -230,7 +266,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
       const epochs = Object.fromEntries(
         await Promise.all(epochKeys.map(async (key) => [key, await this.generation(key)])),
       )
-      if (input.writeToken && input.writeToken !== (await this.captureWriteToken(input.redisPrefix)))
+      if (input.writeToken && input.writeToken !== (await this.readWriteToken(input.redisPrefix)))
         return ['INVALIDATED', 0]
       const cache = await this.getCache()
       if (input.lockKey && (await cache.get(input.lockKey, { bypassL1: true })) !== input.lockValue)
@@ -335,7 +371,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
   private async removeTags(key: string, dataKey: string) {
     const cache = await this.getCache()
     const old = (await cache.get(dataKey, { bypassL1: true })) as LruEnvelope | undefined
-    if (!old) return
+    if (!old || !Array.isArray(old.tags)) return
     for (const tag of old.tags) {
       const tagKey = this.tagKey(old.prefix, tag)
       const next = await liveTagMembers(cache, tagKey)
@@ -352,10 +388,9 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
 
   public async clear(key: string, dataKey: string, metaKey: string, redisPrefix?: string) {
     assertUserKeys(redisPrefix ?? '', key, dataKey, metaKey)
-    return this.serialize(async () => {
-      const epochKey = dataKey + ':epoch'
-      this.assertGenerationFits(epochKey)
-      await this.advanceBarrier(redisPrefix)
+    const epochKey = dataKey + ':epoch'
+    this.assertGenerationFits(epochKey)
+    return this.invalidate(redisPrefix, async () => {
       const cache = await this.getCache()
       await this.setGeneration(epochKey)
       await this.removeTags(key, dataKey)
@@ -366,10 +401,8 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
   public async invalidateTags(tags: string[], redisPrefix: string) {
     tags = normalizeCacheTags(tags, 'Clustered LRU tag invalidation').tags
     if (tags.length === 0) return []
-    return this.serialize(async () => {
-      const epochKeys = tags.map((tag) => redisPrefix + '__adaptive:tag-epoch:' + tag)
-      epochKeys.forEach((key) => this.assertGenerationFits(key))
-      await this.advanceBarrier(redisPrefix)
+    for (const tag of tags) this.assertGenerationFits(redisPrefix + '__adaptive:tag-epoch:' + tag)
+    return this.invalidate(redisPrefix, async () => {
       const cache = await this.getCache()
       const invalidatedKeys = new Set<string>()
       const invalidatedTags = new Set(tags)
@@ -378,17 +411,32 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
         const epochKey = redisPrefix + '__adaptive:tag-epoch:' + tag
         await this.setGeneration(epochKey)
         const tagKey = this.tagKey(redisPrefix, tag)
-        const members = await liveTagMembers(cache, tagKey)
-        for (const key of Object.keys(members)) {
+        const legacyKey = redisPrefix + 'tag:' + tag
+        const indexes = await cache.mGet([tagKey, legacyKey], { bypassL1: true })
+        const [members, legacyMembers] = await Promise.all([
+          liveTagMembers(cache, tagKey, indexes),
+          liveTagMembers(cache, legacyKey, indexes),
+        ])
+        // Leave legacy indexes to expire. Mutating the old index key could
+        // collide with an ordinary entry written by another worker.
+        for (const key of new Set([...Object.keys(members), ...Object.keys(legacyMembers)])) {
           if (invalidatedKeys.has(key)) continue
           const envelope = (await cache.get(key + 'data', { bypassL1: true })) as LruEnvelope | undefined
           // An expired or overwritten entry must not be invalidated by obsolete membership.
-          if (envelope && !envelope.tags.includes(tag)) continue
+          const currentTags = envelope?.tags
+          if (envelope?.prefix !== undefined && envelope.prefix !== redisPrefix) continue
+          if (Array.isArray(currentTags) && !currentTags.includes(tag)) continue
+          if (
+            !envelope &&
+            !Object.prototype.hasOwnProperty.call(members, key) &&
+            !(await cache.get(key + 'meta', { bypassL1: true }))
+          )
+            continue
           invalidatedKeys.add(key)
           // Drop the invalidated indexes once. Batch removals from every other
           // index so a shared tag is not read and rewritten for each member.
-          if (envelope)
-            for (const otherTag of envelope.tags) {
+          if (envelope && Array.isArray(currentTags))
+            for (const otherTag of currentTags) {
               if (envelope.prefix === redisPrefix && invalidatedTags.has(otherTag)) continue
               const otherKey = this.tagKey(envelope.prefix, otherTag)
               let removed = otherIndexes.get(otherKey)
@@ -437,7 +485,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
     if (cluster.isWorker)
       await (this.lockHandlerReady ??= requestClusteredLock(
         {
-          namespace: this.options.namespace || 'adaptive-cache',
+          namespace: this.namespace,
           operation: 'ready',
           key: '',
           owner: '',
@@ -452,7 +500,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
     const lockKey = lastUpdateKey + '-lock'
 
     if (!force) {
-      const lastUpdate = toFiniteNumber(await cache.get(lastUpdateKey, { bypassL1: true }), 0)
+      const lastUpdate = toFiniteNumber(await cache.get(lastUpdateKey, { bypassL1: true }), Number.NaN)
       if (currentTime - lastUpdate < refreshThreshold) {
         return ['EXISTS', refreshThreshold - (currentTime - lastUpdate)]
       }
@@ -492,7 +540,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
       return releasePrimaryLock(cache.getCache(), lastUpdateKey, lockValue, currentTime, recordRefresh)
     const result = await requestClusteredLock(
       {
-        namespace: this.options.namespace || 'adaptive-cache',
+        namespace: this.namespace,
         operation: 'release',
         key: lastUpdateKey,
         owner: lockValue,
@@ -554,7 +602,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
 
     const localL1 = this.options.localL1
     const cacheOptions = {
-      namespace: this.options.namespace || 'adaptive-cache',
+      namespace: this.namespace,
       maxSize: this.maxSizeBytes,
       maxEntrySize: this.maxEntrySizeBytes,
       timeout: this.options.timeout,
@@ -624,7 +672,7 @@ export class ClusteredLruAdaptiveCacheBackend implements AdaptiveCacheBackend {
   }
 
   private tagKey(redisPrefix: string, tag: string) {
-    return redisPrefix + 'tag:' + tag
+    return redisPrefix + '__adaptive:tag-index:' + tag
   }
 }
 

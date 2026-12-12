@@ -1,4 +1,4 @@
-import Redis from 'ioredis'
+import type { Redis } from 'ioredis'
 import { randomUUID } from 'node:crypto'
 import { Logger } from '../lib/logger'
 import { normalizeCacheTags } from '../tagValidation'
@@ -84,12 +84,10 @@ export class L1RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
   }
 
   public async fetch(input: AdaptiveCacheBackendFetchInput) {
-    const token = await this.redis.captureWriteToken(input.redisPrefix)
     const l1Result = await this.lru.fetch(input)
     if (
-      l1Result &&
-      l1Result.writeToken === token &&
-      (await this.redis.validateRevision(input.dataKey, input.redisPrefix, token, l1Result.revision))
+      l1Result?.writeToken &&
+      (await this.redis.validateRevision(input.dataKey, input.redisPrefix, l1Result.writeToken, l1Result.revision))
     ) {
       // Validation latency cannot extend the L1 lifetime.
       if (!l1Result.freshUntil || l1Result.freshUntil > Date.now()) return { ...l1Result, layer: 'l1' as const }
@@ -100,8 +98,10 @@ export class L1RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
     // even while the subscriber is unavailable or still connecting.
     const generation = this.state.generation
     const redisResult = await this.redis.fetch(input)
-    if (hasFreshLifetime(redisResult) && generation === this.state.generation) {
-      const hydration = this.lru.hydrateFromFetch(input, redisResult, token)
+    if (hasFreshLifetime(redisResult) && redisResult.revision && generation === this.state.generation) {
+      const hydration = this.redis.captureWriteToken(input.redisPrefix).then((token) => {
+        if (generation === this.state.generation) return this.lru.hydrateFromFetch(input, redisResult, token)
+      })
       this.state.hydrations.add(hydration)
       try {
         await hydration
@@ -131,7 +131,7 @@ export class L1RedisAdaptiveCacheBackend implements AdaptiveCacheBackend {
         if (token !== (await this.redis.captureWriteToken(input.redisPrefix))) return ['INVALIDATED', 0]
         // Use the remaining Redis lifetime: hydration latency and jitter must not extend freshness.
         const current = await this.redis.fetch({ ...input, includeDebugHeaders: true })
-        if (hasFreshLifetime(current) && current.encodedData === input.encodedData) {
+        if (hasFreshLifetime(current) && current.revision && current.encodedData === input.encodedData) {
           await this.lru.hydrateFromFetch({ ...input, includeDebugHeaders: true }, current, token)
         }
         if (!hasFreshLifetime(current)) await this.lru.deleteKeys([input.key])

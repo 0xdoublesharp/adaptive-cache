@@ -66,10 +66,13 @@ describe('TTL policy configuration', () => {
     expect(writes).toHaveLength(0)
   })
 
-  it.each(['aimd', 'ewma'] as const)('rejects %s on custom backends that do not declare support', (type) => {
-    const { backend } = recorder()
-    expect(() => new AdaptiveCache({ backend, ttlPolicy: { type } })).toThrow(/TTL polic/)
-  })
+  it.each(['aimd', 'ewma', 'periodic'] as const)(
+    'rejects %s on custom backends that do not declare support',
+    (type) => {
+      const { backend } = recorder()
+      expect(() => new AdaptiveCache({ backend, ttlPolicy: { type } })).toThrow(/TTL polic/)
+    },
+  )
 
   it('retains default adaptive behavior for existing custom backends', async () => {
     const { backend, writes } = recorder()
@@ -84,6 +87,7 @@ describe('TTL policy configuration', () => {
   })
 
   it.each([
+    [{ type: 'periodic' }, { type: 'periodic' }],
     [{ type: 'aimd' }, { type: 'aimd', increaseSeconds: 5, decreaseFactor: 0.5 }],
     [{ type: 'ewma' }, { type: 'ewma', halfLifeSeconds: 300, targetChangeProbability: 0.1 }],
     [

@@ -59,7 +59,9 @@ declare module 'ioredis' {
       lockExpiration: number,
       lockValue: string,
       force: number,
-    ): Promise<ShouldRefreshCacheEXISTS | ShouldRefreshCacheUPDATING | ShouldRefreshCacheUPDATE>
+    ): Promise<
+      [status: RedisStatusEXISTS, ttl: string | number] | ShouldRefreshCacheUPDATING | ShouldRefreshCacheUPDATE
+    >
     releaseCacheRefreshLock(
       lastUpdateKey: string,
       lockKey: string,
@@ -74,6 +76,7 @@ export type AdaptiveCacheBackendName = 'redis' | 'l1-redis' | 'clustered-lru'
 
 export type AdaptiveCacheTtlPolicy =
   | { type: 'adaptive' }
+  | { type: 'periodic' }
   | { type: 'aimd'; increaseSeconds?: number; decreaseFactor?: number }
   | { type: 'ewma'; halfLifeSeconds?: number; targetChangeProbability?: number }
 
@@ -82,6 +85,14 @@ export interface AdaptiveCacheTtlPolicyState {
   observedAt: number
   observedHash: string
   changeRate: number
+  /** Change counter at the most recent timed EWMA sample. */
+  observedChangeCount?: number
+  /** Midpoint of the last detected change window and its estimated recurrence. */
+  changeAtMs?: number
+  periodMs?: number
+  predictable?: boolean
+  /** Earliest scheduled expiry, retained across early refreshes. */
+  growAfterMs?: number
 }
 
 export interface AdaptiveCacheMetadata {
@@ -219,8 +230,11 @@ export interface AdaptiveCacheBackend {
   invalidateNamespace?(redisPrefix: string): Promise<void>
   onEvent?(listener: (event: AdaptiveCacheEvent) => void): () => void
   fetch(input: AdaptiveCacheBackendFetchInput): Promise<AdaptiveCacheFetchResult | null>
-  /** Results must align with inputs, including duplicates. */
-  fetchMany?(inputs: AdaptiveCacheBackendFetchInput[]): Promise<Array<AdaptiveCacheFetchResult | null>>
+  /** Align results with inputs, including duplicates. Report individual failures by index and leave those slots null. */
+  fetchMany?(
+    inputs: AdaptiveCacheBackendFetchInput[],
+    onError?: (index: number, error: unknown) => void,
+  ): Promise<Array<AdaptiveCacheFetchResult | null>>
   update(input: AdaptiveCacheBackendUpdateInput): Promise<AdaptiveCacheUpdateResult>
   clear(key: string, dataKey: string, metaKey: string, redisPrefix?: string): Promise<void>
   invalidateTags(tags: string[], redisPrefix: string): Promise<string[]>

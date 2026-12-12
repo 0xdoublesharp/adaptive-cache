@@ -15,7 +15,7 @@ if force ~= 1 then
     if lastUpdateNum ~= nil then
         lastUpdate = lastUpdateNum
         if currentTime - lastUpdate < refreshThreshold then
-            return { "EXISTS", refreshThreshold - (currentTime - lastUpdate) }
+            return { "EXISTS", string.format("%.17g", refreshThreshold - (currentTime - lastUpdate)) }
         end
     end
 

@@ -114,7 +114,7 @@ const setHitHeaders = (res: ExpressResponseLike, includeHeaders: boolean, hit: A
   }
 }
 
-const responseHeaders = (res: ExpressResponseLike, contentEncoding: unknown) => {
+const responseHeaders = (res: HttpResponseLike, contentEncoding: unknown) => {
   const headers = { ...res.getHeaders?.() }
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() === 'content-encoding') delete headers[name]
@@ -148,11 +148,11 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
   const cachePrefix = keyPrefix || redisPrefix
   const owned = !options.cache
   const cacheInstance = options.cache || new AdaptiveCache(options)
-  const requestCacheKey = (req: Req) =>
+  const requestCacheKey = (req: Req, query = req.query) =>
     buildHttpCacheKey({
       req,
       requestPath: req.originalUrl.split('?')[0],
-      query: req.query,
+      query,
       cachePrefix,
       ignoreQueryParams,
       key: options.key,
@@ -190,9 +190,9 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
     return closePromise
   }
 
-  const responseCacheable = (req: Req, response: HttpResponseLike) => {
+  const responseCacheable = (req: Req, response: HttpResponseLike, policyResponse = response) => {
     try {
-      return isResponseCacheable(req, response, options)
+      return isResponseCacheable(req, response, options, policyResponse)
     } catch (error) {
       cacheInstance.logger.error('adaptiveCache response policy failed:', error)
       return false
@@ -202,11 +202,21 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
   const middleware = async (req: any, res: ExpressResponseLike, next: ExpressNextFunctionLike) => {
     const method = req.method?.toUpperCase()
     if (method && method !== 'GET' && !(loader && method === 'HEAD')) return next()
+    let sendStarted = false
+    const accept = (snapshot: HttpResponseLike) => responseCacheable(req, res.getHeaders ? snapshot : res, res)
     const transport =
-      loader && res.prependOnceListener ? watchHttpResponse(res as HttpResponseTransport, res) : undefined
+      loader && res.prependOnceListener
+        ? watchHttpResponse(
+            res as HttpResponseTransport,
+            res,
+            undefined,
+            (snapshot) => !sendStarted || accept(snapshot),
+          )
+        : undefined
+    const timeoutMs = cacheInstance.resolveLoadTimeoutMs(options)
     const { loadOnce, wait, remaining, signal, expire } = createHttpLoader(
       (context) => loader!(req, context),
-      cacheInstance.resolveLoadTimeoutMs(options),
+      timeoutMs,
       transport?.signal,
     )
     const serveBypass = async (diagnostic: 'BYPASS' | 'RETRY' = 'BYPASS') => {
@@ -232,12 +242,12 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
       return serveBypass()
     }
 
-    const overrideCache = req.query?.refresh === 'true' || forceRefresh
+    const query = req.query
+    const overrideCache = query?.refresh === 'true' || forceRefresh
     const originalSend = res.send
-    let sendStarted = false
 
     try {
-      const adaptiveCacheKey = requestCacheKey(req)
+      const adaptiveCacheKey = requestCacheKey(req, query)
       if (!adaptiveCacheKey) return serveBypass()
 
       if (loader) {
@@ -316,13 +326,14 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
                   sendStarted = false
                   throw new HttpSourceError(error)
                 }
-                if (transport && !(await transport.completion)) return UNSHAREABLE_HTTP_RESULT
-                if (!responseCacheable(req, res)) return UNSHAREABLE_HTTP_RESULT
+                const completed = transport ? await transport.completion : res
+                if (!completed || (!transport && !accept(res))) return UNSHAREABLE_HTTP_RESULT
+                const finalResponse = res.getHeaders ? completed : res
                 return encodeHttpResponse(
                   candidate,
-                  res.statusCode,
-                  res.getHeader?.('content-type'),
-                  responseHeaders(res, contentEncoding),
+                  finalResponse.statusCode,
+                  finalResponse.getHeader?.('content-type'),
+                  responseHeaders(finalResponse, contentEncoding),
                   options.policyHeaders,
                 )
               },
@@ -346,10 +357,10 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
         return res.send(cloneHttpBody(response.body))
       }
 
-      const result = await wait(() => cacheInstance.get(adaptiveCacheKey))
+      const result = overrideCache ? null : await wait(() => cacheInstance.get(adaptiveCacheKey))
       if (!allowsReplay()) return serveBypass()
       let hitFailed = false
-      if (result && !overrideCache) {
+      if (result) {
         try {
           const response = decodeHttpResponse(result.data)
           if (responseCacheable(req, cachedPolicyResponse(response))) {
@@ -371,35 +382,42 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
       const writeFence = await wait(() => captureWriteToken(cacheInstance))
       if (!writeFence.writable) return next()
 
-      const capture = (body: unknown, contentEncoding: unknown, expressEnd?: true) => {
-        if (!isCacheableHttpBody(body) || !responseCacheable(req, res)) return
-        const response = Object.assign(
-          encodeHttpResponse(
-            body,
-            res.statusCode,
-            res.getHeader?.('content-type'),
-            responseHeaders(res, contentEncoding),
-            options.policyHeaders,
-          ),
-          expressEnd ? { expressEnd } : {},
-        )
+      const prepareCapture = (body: unknown, expressEnd?: true) => {
+        // Headers passed directly to writeHead can bypass getHeaders().
+        if (res.headersSent || res.destroyed || res.closed || !isCacheableHttpBody(body)) return
+        const candidate = cloneHttpBody(normalizeHttpBody(body))
+        const contentEncoding = res.getHeader?.('content-encoding')
+        const completion = res.prependOnceListener
+          ? watchHttpResponse(res as HttpResponseTransport, res, timeoutMs, accept).completion
+          : undefined
         const update = async () => {
-          let currentMaxTTL = cacheInstance.resolveMaxTTL(cloneHttpBody(parseJsonBody(body)), {
+          const completed = completion ? await completion : res
+          if (!completed || closed || (!completion && !accept(res))) return
+          const finalResponse = res.getHeaders ? completed : res
+          const response = encodeHttpResponse(
+            candidate,
+            finalResponse.statusCode,
+            finalResponse.getHeader?.('content-type'),
+            responseHeaders(finalResponse, contentEncoding),
+            options.policyHeaders,
+          )
+          let currentMaxTTL = cacheInstance.resolveMaxTTL(cloneHttpBody(parseJsonBody(candidate)), {
             maxTTL: options.maxTTL,
           })
           if (typeof options.maxTTL === 'function') cacheInstance.logger.debug('Overriding maxTTL:', currentMaxTTL)
-          if (res.statusCode === 404) {
+          const negative = finalResponse.statusCode === 404
+          if (negative) {
             currentMaxTTL = boundedNegativeTTL(options.negativeTTL, currentMaxTTL) as number
           }
           const requestTags = Array.isArray(tags) ? tags : typeof tags === 'function' ? tags(req) : []
-          await cacheInstance.set(adaptiveCacheKey, response, {
+          await cacheInstance.set(adaptiveCacheKey, expressEnd ? Object.assign(response, { expressEnd }) : response, {
             maxTTL: currentMaxTTL,
             tags: requestTags,
             writeToken: writeFence.token,
-            ...(res.statusCode === 404 ? { staleTTL: 0 } : {}),
+            ...(negative ? { staleTTL: 0 } : {}),
           })
         }
-        trackWrite(update().catch((error) => cacheInstance.logger.error('Cache update failed:', error)))
+        return () => trackWrite(update().catch((error) => cacheInstance.logger.error('Cache update failed:', error)))
       }
 
       let viaSend = false
@@ -407,9 +425,9 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
         res.send = originalSend
         viaSend = true
         body = normalizeHttpBody(body)
-        const contentEncoding = res.getHeader?.('content-encoding')
+        const capture = prepareCapture(body)
         const sent = originalSend.call(res, body)
-        capture(body, contentEncoding)
+        capture?.()
         return sent
       }
 
@@ -426,12 +444,13 @@ export const adaptiveExpressCache = <Req extends ExpressRequestLike = ExpressReq
         res.end = function (chunk: unknown, ...args: any[]) {
           res.end = end
           res.write = write
-          const contentEncoding = res.getHeader?.('content-encoding')
-          const ended = end.call(this, chunk, ...args)
+          let capture: ReturnType<typeof prepareCapture>
           if (!streamed && !viaSend && (typeof chunk === 'string' || chunk instanceof Uint8Array)) {
             const body = typeof chunk === 'string' && Buffer.isEncoding(args[0]) ? Buffer.from(chunk, args[0]) : chunk
-            capture(body, contentEncoding, true)
+            capture = prepareCapture(body, true)
           }
+          const ended = end.call(this, chunk, ...args)
+          capture?.()
           return ended
         }
       }

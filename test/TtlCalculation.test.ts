@@ -12,6 +12,66 @@ const next = (
 ) => ({ ...calculateNextMetadata(previous, hash, initial, max, 2, policy, now), hash })
 
 describe('TTL policy calculations', () => {
+  it.each([
+    [0.25, 2, 0.5],
+    [1, 1.5, 1.5],
+    [5, 1.2, 6],
+    [5, 1.4, 7],
+    [5, 0.9, 5],
+    [5, 1, 5],
+    [5, Number.MAX_VALUE, 100],
+  ])('grows an unchanged TTL of %s with scaling %s', (initial, scaling, expected) => {
+    const first = { hash: 'a', dataTTL: initial, changeCount: 1 }
+    expect(calculateNextMetadata(first, 'a', initial, 100, scaling).dataTTL).toBe(expected)
+  })
+
+  it('retains evidence of changes that reverse between timed EWMA observations', () => {
+    const policy = { type: 'ewma', halfLifeSeconds: 10 } as const
+    const a = next(undefined, 'a', policy)
+    const b = next(a, 'b', policy)
+    const reversed = next(b, 'a', policy)
+    expect(reversed.ttlPolicyState).toEqual(a.ttlPolicyState)
+    const timed = next(reversed, 'a', policy, 11000)
+    expect(timed.dataTTL).toBe(5)
+    expect(timed.ttlPolicyState?.changeRate).toBeCloseTo(next(a, 'b', policy, 11000).ttlPolicyState!.changeRate, 12)
+    expect(next(timed, 'a', policy, 21000).ttlPolicyState!.changeRate).toBeCloseTo(
+      timed.ttlPolicyState!.changeRate / 2,
+      12,
+    )
+  })
+
+  it('reads EWMA state from writers that did not record the change counter', () => {
+    const policy = { type: 'ewma', halfLifeSeconds: 10 } as const
+    const prior = next(undefined, 'a', policy)
+    delete prior.ttlPolicyState!.observedChangeCount
+    expect(next(prior, 'a', policy, 11000).dataTTL).toBe(10)
+    expect(next(prior, 'b', policy, 11000).dataTTL).toBe(5)
+  })
+
+  it('requires two consistent intervals and forgets the forecast on a policy switch', () => {
+    const policy = { type: 'periodic' } as const
+    let previous: AdaptiveCacheMetadata | undefined
+    for (const [t, hash] of [
+      [0, 'a'],
+      [50, 'a'],
+      [60, 'b'],
+      [110, 'b'],
+      [120, 'c'],
+      [170, 'c'],
+    ] as const) {
+      previous = next(previous, hash, policy, t * 1000)
+      expect(previous.ttlPolicyState?.predictable).toBeFalsy()
+    }
+    const forecast = next(previous, 'd', policy, 180000)
+    expect(forecast.dataTTL).toBe(15)
+    expect(forecast.ttlPolicyState).toMatchObject({ changeAtMs: 175000, periodMs: 60000, predictable: true })
+    const ordinary = next(forecast, 'd', undefined, 181000)
+    expect(ordinary.ttlPolicyState).toBeUndefined()
+    const reset = next(ordinary, 'd', policy, 182000)
+    expect(reset.dataTTL).toBe(5)
+    expect(reset.ttlPolicyState?.periodMs).toBeUndefined()
+  })
+
   it('preserves the default adaptive trajectory and legacy metadata history', () => {
     let metadata: AdaptiveCacheMetadata | undefined
     const values = ['a', 'a', 'a', 'b', 'b'].map((hash) => {
